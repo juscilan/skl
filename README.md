@@ -82,19 +82,21 @@ After enabling them the first time, **quit and reopen the terminal** so the perm
 
 Stop at any time with `Ctrl+C`.
 
+When the button is **not** on screen, `send-click` stays on hold and keeps watching silently, waiting for the next matching button to appear. It prints `standing by, waiting for a "..." button to appear...` once, then clicks automatically as soon as a button shows up.
+
 ### Flags
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `-title` | string | `Confirmar` | Text/title of the button to click. Matched case-insensitively as a substring. |
-| `-count` | int | `0` | Stop after N clicks. `0` runs forever. |
+| `-title` | string | `Confirmar` | Text/title of the button to click. Matched case-insensitively (exact match first, then substring). |
+| `-count` | int | `0` | Stop after N clicks. `0` runs forever (staying on hold between clicks). |
 | `-delay` | int | `2` | Seconds to wait before starting. |
-| `-interval` | duration | `2s` | Delay between clicks (e.g. `500ms`, `1s`, `2s`). |
+| `-interval` | duration | `2s` | How often to check for the button (e.g. `500ms`, `1s`, `2s`). |
 | `-debug` | bool | `false` | Print Accessibility matches and every OCR string on screen (with coordinates), then exit **without clicking**. |
 
 ## Debugging
 
-If the tool prints `target button not found on screen yet, retrying...`, the label it sees on screen does not match `-title`. Run debug mode with the button visible:
+If the tool stays on hold (`standing by, waiting for a "..." button to appear...`), the label it sees on screen does not match `-title`. Run debug mode with the button visible:
 
 ```sh
 ./send-click -debug -title Confirmar
@@ -105,12 +107,13 @@ The output shows:
 - `AX ... title="..."` — matching Accessibility elements and whether they are pressable.
 - `OCR (x,y) "..."` — every piece of text detected on the main display and its screen position.
 
-Use whatever string the button actually renders and pass it to `-title`. Because matching is a case-insensitive substring, a shorter, distinctive fragment (e.g. `Confirm`) usually works best.
+Use whatever string the button actually renders and pass it to `-title`. Matching tries an exact (case-insensitive) match first, then a substring, so a distinctive fragment (e.g. `Confirm`) works too — but an exact label is safest.
 
 ## How it works
 
 - Enumerates on-screen windows with `CGWindowListCopyWindowInfo` to get candidate app PIDs.
-- For each app, builds its Accessibility tree (`AXUIElement`) and walks it (depth- and budget-limited) looking for an element whose `AXTitle`, `AXDescription`, `AXValue`, `AXHelp`, `AXIdentifier` or `AXLabel` contains the target text. If the match is a child of a button, it walks up to the nearest pressable ancestor and performs `AXPress`.
+- For each app, builds its Accessibility tree (`AXUIElement`) and walks it (depth- and budget-limited) looking for an element whose `AXTitle`, `AXDescription`, `AXValue`, `AXHelp`, `AXIdentifier` or `AXLabel` matches the target text.
+- To avoid pressing the wrong thing, only **button-like** controls are accepted (`AXButton`, `AXLink`, `AXMenuItem`, `AXPopUpButton`, `AXMenuButton`, `AXToggleButton`) — this prevents matching stray text (terminal output, logs) or browser tabs whose long titles merely contain the word. Exact matches are tried before substring matches. When the text lives inside a button, it walks up to the nearest pressable button-like ancestor and performs `AXPress`.
 - If nothing is found, it captures the main display, runs `VNRecognizeTextRequest` (Vision), and clicks the center of the matching text box using `CGEvent` mouse events, restoring your original cursor position afterwards.
 - Chromium/Electron apps are nudged with `AXEnhancedUserInterface` and `AXManualAccessibility` so their accessibility tree is built.
 
@@ -120,8 +123,8 @@ Use whatever string the button actually renders and pass it to `-title`. Because
 
 - **"Accessibility permission missing"** — add your terminal in System Settings → Privacy & Security → Accessibility, then reopen the terminal.
 - **"screen capture is unavailable"** — grant Screen Recording to your terminal, then reopen it.
-- **It says "not found" but the button is visible** — run `-debug` and use the exact OCR/AX text (see [Debugging](#debugging)).
-- **It clicks the wrong thing** — use a more specific `-title` and prefer Accessibility matches (they target the pressable button, not raw text).
+- **It stays on hold but the button is visible** — run `-debug` and use the exact OCR/AX text (see [Debugging](#debugging)).
+- **It clicks the wrong thing** — use a more specific `-title`; an exact label is preferred over substring matches.
 
 ## Credits
 

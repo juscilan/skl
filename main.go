@@ -12,6 +12,7 @@ package main
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/sysctl.h>
 
 // ------------------------------------------------------------------ helpers
 
@@ -31,7 +32,7 @@ static bool cf_str_contains(CFTypeRef v, CFStringRef needle) {
 	return CFStringFind((CFStringRef)v, needle, kCFCompareCaseInsensitive).location != kCFNotFound;
 }
 
-static bool element_has_text(AXUIElementRef el, CFStringRef needle) {
+static bool element_has_text(AXUIElementRef el, CFStringRef needle, int exact) {
 	CFStringRef attrs[] = {
 		CFSTR("AXTitle"), CFSTR("AXDescription"), CFSTR("AXValue"),
 		CFSTR("AXHelp"), CFSTR("AXIdentifier"), CFSTR("AXLabel")
@@ -40,7 +41,7 @@ static bool element_has_text(AXUIElementRef el, CFStringRef needle) {
 	for (int i = 0; i < n; i++) {
 		CFTypeRef v = NULL;
 		if (AXUIElementCopyAttributeValue(el, attrs[i], &v) == kAXErrorSuccess && v) {
-			bool hit = cf_str_contains(v, needle);
+			bool hit = exact ? cf_str_equals(v, needle) : cf_str_contains(v, needle);
 			CFRelease(v);
 			if (hit) return true;
 		}
@@ -65,12 +66,34 @@ static bool element_is_pressable(AXUIElementRef el) {
 	return pressable;
 }
 
+// Only accept real button-like controls as click targets. This prevents matching
+// arbitrary text (e.g. the command line shown in a terminal, log output, a label)
+// whose far-away ancestor happens to advertise a press action.
+static bool role_is_clickable(AXUIElementRef el) {
+	CFTypeRef r = NULL;
+	if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &r) != kAXErrorSuccess || !r) return false;
+	bool ok = false;
+	if (CFGetTypeID(r) == CFStringGetTypeID()) {
+		CFStringRef role = (CFStringRef)r;
+		CFStringRef roles[] = {
+			CFSTR("AXButton"), CFSTR("AXMenuItem"), CFSTR("AXPopUpButton"),
+			CFSTR("AXLink"), CFSTR("AXToggleButton"), CFSTR("AXMenuButton")
+		};
+		int n = (int)(sizeof(roles) / sizeof(roles[0]));
+		for (int i = 0; i < n; i++) {
+			if (CFStringCompare(role, roles[i], 0) == kCFCompareEqualTo) { ok = true; break; }
+		}
+	}
+	CFRelease(r);
+	return ok;
+}
+
 // If the matched text lives inside a button (common in web pages: <button><span>),
-// walk up the tree until we find the pressable element.
+// walk up the tree until we find the pressable button-like element.
 static AXUIElementRef pressable_ancestor(AXUIElementRef el) {
 	AXUIElementRef cur = (AXUIElementRef)CFRetain(el);
 	for (int d = 0; d < 10 && cur; d++) {
-		if (element_is_pressable(cur)) return cur;
+		if (element_is_pressable(cur) && role_is_clickable(cur)) return cur;
 		CFTypeRef parent = NULL;
 		AXUIElementRef next = NULL;
 		if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parent) == kAXErrorSuccess && parent) {
@@ -84,11 +107,11 @@ static AXUIElementRef pressable_ancestor(AXUIElementRef el) {
 	return NULL;
 }
 
-static AXUIElementRef ax_find(AXUIElementRef el, CFStringRef needle, int depth, int *budget) {
+static AXUIElementRef ax_find(AXUIElementRef el, CFStringRef needle, int depth, int *budget, int exact) {
 	if (!el || depth > 80 || *budget <= 0) return NULL;
 	(*budget)--;
 
-	if (element_has_text(el, needle)) {
+	if (element_has_text(el, needle, exact)) {
 		AXUIElementRef target = pressable_ancestor(el);
 		if (target) return target;
 	}
@@ -100,7 +123,7 @@ static AXUIElementRef ax_find(AXUIElementRef el, CFStringRef needle, int depth, 
 			CFIndex n = CFArrayGetCount(arr);
 			for (CFIndex i = 0; i < n; i++) {
 				AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
-				AXUIElementRef found = ax_find(child, needle, depth + 1, budget);
+				AXUIElementRef found = ax_find(child, needle, depth + 1, budget, exact);
 				if (found) {
 					CFRelease(children);
 					return found;
@@ -198,21 +221,26 @@ static int ax_press_button(const char *title) {
 	int n = window_pids(pids, 256);
 	int result = 0;
 
-	for (int i = 0; i < n && result == 0; i++) {
-		AXUIElementRef app = AXUIElementCreateApplication(pids[i]);
-		if (!app) continue;
+	// Phase 1: exact matches only. This avoids pressing browser tabs / list rows
+	// whose (long) titles merely contain the target word. Phase 2 falls back to
+	// substring matching for labels that carry extra text.
+	for (int exact = 1; exact >= 0 && result == 0; exact--) {
+		for (int i = 0; i < n && result == 0; i++) {
+			AXUIElementRef app = AXUIElementCreateApplication(pids[i]);
+			if (!app) continue;
 
-		// Nudge Chromium/Electron apps to build their accessibility tree.
-		AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
-		AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+			// Nudge Chromium/Electron apps to build their accessibility tree.
+			AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+			AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
 
-		int budget = 30000;
-		AXUIElementRef found = ax_find(app, needle, 0, &budget);
-		if (found) {
-			result = (AXUIElementPerformAction(found, kAXPressAction) == kAXErrorSuccess) ? 1 : 0;
-			CFRelease(found);
+			int budget = 40000;
+			AXUIElementRef found = ax_find(app, needle, 0, &budget, exact);
+			if (found) {
+				if (AXUIElementPerformAction(found, kAXPressAction) == kAXErrorSuccess) result = 1;
+				CFRelease(found);
+			}
+			CFRelease(app);
 		}
-		CFRelease(app);
 	}
 
 	CFRelease(needle);
@@ -276,6 +304,54 @@ static void click_at_point(double x, double y) {
 
 // ------------------------------------------------------------------ OCR
 
+static pid_t parent_of(pid_t pid) {
+	struct kinfo_proc info;
+	int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+	size_t size = sizeof(info);
+	memset(&info, 0, sizeof(info));
+	if (sysctl(mib, 4, &info, &size, NULL, 0) != 0) return 0;
+	return info.kp_eproc.e_ppid;
+}
+
+static int ancestor_pids(pid_t *out, int max) {
+	int count = 0;
+	pid_t p = getppid();
+	while (p > 1 && count < max) {
+		out[count++] = p;
+		p = parent_of(p);
+	}
+	return count;
+}
+
+// True if the point falls inside a window owned by this process's ancestors
+// (i.e. the terminal that launched us). Used to avoid OCR "clicking" the
+// command line / log output shown in that terminal.
+static bool point_in_owned_window(double x, double y, pid_t *owners, int nowners) {
+	CFArrayRef windows = CGWindowListCopyWindowInfo(
+		kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+	if (!windows) return false;
+	bool inside = false;
+	CFIndex n = CFArrayGetCount(windows);
+	for (CFIndex i = 0; i < n && !inside; i++) {
+		CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
+		CFNumberRef num = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowOwnerPID);
+		if (!num) continue;
+		int pid = 0;
+		if (!CFNumberGetValue(num, kCFNumberIntType, &pid)) continue;
+		bool match = false;
+		for (int j = 0; j < nowners; j++) if (owners[j] == pid) { match = true; break; }
+		if (!match) continue;
+		CFDictionaryRef b = (CFDictionaryRef)CFDictionaryGetValue(info, kCGWindowBounds);
+		if (!b) continue;
+		CGRect r;
+		if (!CGRectMakeWithDictionaryRepresentation(b, &r)) continue;
+		if (x >= r.origin.x && x < r.origin.x + r.size.width &&
+		    y >= r.origin.y && y < r.origin.y + r.size.height) inside = true;
+	}
+	CFRelease(windows);
+	return inside;
+}
+
 // Returns: 1 found (x,y set), 0 not found, -1 failed, -2 no screen image.
 // When dump is non-zero, prints every recognized string and screen point instead
 // of searching, and returns 1 if the screen could be read.
@@ -311,6 +387,8 @@ static int ocr_scan(const char *text, double *outX, double *outY, int dump) {
 
 		NSError *err = nil;
 		int result = 0;
+		pid_t owners[64];
+		int nowners = ancestor_pids(owners, 64);
 		if (![handler performRequests:@[req] error:&err]) {
 			result = -1;
 		} else {
@@ -325,11 +403,19 @@ static int ocr_scan(const char *text, double *outX, double *outY, int dump) {
 				double py = bounds.origin.y + ny * bounds.size.height;
 				if (dump) {
 					printf("OCR (%.0f,%.0f) \"%s\"\n", px, py, [[top string] UTF8String]);
-				} else if (needle && [[top string] rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
-					*outX = px;
-					*outY = py;
-					result = 1;
-					break;
+				} else if (needle) {
+					NSString *s = [top string];
+					if ([s rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
+						// Reject hits where the word is buried inside a long line (shell prompt,
+						// command line, log output, status text). Real button labels are short.
+						NSUInteger tl = [s length], nl = [needle length];
+						if (tl <= nl * 2 + 16 && !point_in_owned_window(px, py, owners, nowners)) {
+							*outX = px;
+							*outY = py;
+							result = 1;
+							break;
+						}
+					}
 				}
 			}
 		}
