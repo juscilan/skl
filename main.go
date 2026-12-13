@@ -447,7 +447,7 @@ import (
 )
 
 func main() {
-	delay := flag.Int("delay", 2, "seconds to wait before starting")
+	delay := flag.Int("delay", 1, "seconds to wait before starting")
 	interval := flag.Duration("interval", 2*time.Second, "delay between clicks")
 	title := flag.String("title", "Confirmar", "text/title of the button to click")
 	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
