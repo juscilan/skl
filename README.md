@@ -18,20 +18,42 @@ Built for automating repetitive dialogs (e.g. a `Confirmar` button that keeps sh
 
 ## Install
 
+### Prebuilt binaries
+
+Prebuilt binaries are included in the repository:
+
+| File | Architecture | For |
+| --- | --- | --- |
+| `send-click` | `arm64` | Apple Silicon (M1/M2/M3/M4) |
+| `send-click-intel` | `x86_64` | Intel Macs |
+
+Pick the one that matches your Mac (`uname -m` prints `arm64` or `x86_64`).
+
 ### Build from source
 
 ```sh
 git clone <this-repo-url> send-click
 cd send-click
+
+# Apple Silicon (native)
 go build -o send-click .
+
+# Intel (cross-compile with cgo)
+GOOS=darwin GOARCH=amd64 CGO_ENABLED=1 CC="clang -arch x86_64" \
+  go build -o send-click-intel .
 ```
 
-This produces a native `send-click` binary in the current directory.
+Each command produces a native Mach-O binary in the current directory. Verify with:
+
+```sh
+file send-click send-click-intel
+```
 
 To install it on your `PATH`:
 
 ```sh
-sudo mv send-click /usr/local/bin/
+sudo mv send-click /usr/local/bin/          # Apple Silicon
+sudo mv send-click-intel /usr/local/bin/send-click   # Intel
 ```
 
 ## Permissions

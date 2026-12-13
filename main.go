@@ -403,6 +403,7 @@ func main() {
 	}
 
 	clicks := 0
+	waiting := false
 	for {
 		method := ""
 		if axPress(*title) == 1 {
@@ -418,6 +419,7 @@ func main() {
 		}
 
 		if method == "accessibility" || method == "ocr" {
+			waiting = false
 			clicks++
 			fmt.Printf("clicked target button via %s (#%d)\n", method, clicks)
 			if *count > 0 && clicks >= *count {
@@ -425,9 +427,13 @@ func main() {
 				return
 			}
 		} else if method == "screen-recording-missing" {
-			fmt.Println("target not found via accessibility, and screen capture is unavailable (grant Screen Recording).")
-		} else {
-			fmt.Println("target button not found on screen yet, retrying...")
+			if !waiting {
+				fmt.Println("standing by: target not found and screen capture is unavailable (grant Screen Recording).")
+				waiting = true
+			}
+		} else if !waiting {
+			fmt.Printf("standing by, waiting for a %q button to appear...\n", *title)
+			waiting = true
 		}
 
 		select {
