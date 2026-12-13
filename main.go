@@ -1,8 +1,352 @@
 package main
 
 /*
-#cgo LDFLAGS: -framework CoreGraphics -framework CoreFoundation -framework ApplicationServices
-#include <ApplicationServices/ApplicationServices.h>
+#cgo CFLAGS: -x objective-c
+#cgo LDFLAGS: -framework ApplicationServices -framework CoreGraphics -framework CoreFoundation -framework Foundation -framework Vision -framework ImageIO
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <Vision/Vision.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+// ------------------------------------------------------------------ helpers
+
+static bool cf_str_equals(CFTypeRef v, CFStringRef needle) {
+	if (!v || CFGetTypeID(v) != CFStringGetTypeID()) return false;
+	CFMutableStringRef m = CFStringCreateMutableCopy(NULL, 0, (CFStringRef)v);
+	if (!m) return false;
+	CFStringTrimWhitespace(m);
+	bool eq = CFStringCompare(m, needle, kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+	CFRelease(m);
+	return eq;
+}
+
+static bool cf_str_contains(CFTypeRef v, CFStringRef needle) {
+	if (!v || CFGetTypeID(v) != CFStringGetTypeID()) return false;
+	if (CFStringGetLength(needle) == 0) return true;
+	return CFStringFind((CFStringRef)v, needle, kCFCompareCaseInsensitive).location != kCFNotFound;
+}
+
+static bool element_has_text(AXUIElementRef el, CFStringRef needle) {
+	CFStringRef attrs[] = {
+		CFSTR("AXTitle"), CFSTR("AXDescription"), CFSTR("AXValue"),
+		CFSTR("AXHelp"), CFSTR("AXIdentifier"), CFSTR("AXLabel")
+	};
+	int n = (int)(sizeof(attrs) / sizeof(attrs[0]));
+	for (int i = 0; i < n; i++) {
+		CFTypeRef v = NULL;
+		if (AXUIElementCopyAttributeValue(el, attrs[i], &v) == kAXErrorSuccess && v) {
+			bool hit = cf_str_contains(v, needle);
+			CFRelease(v);
+			if (hit) return true;
+		}
+	}
+	return false;
+}
+
+static bool element_is_pressable(AXUIElementRef el) {
+	CFArrayRef actions = NULL;
+	bool pressable = false;
+	if (AXUIElementCopyActionNames(el, &actions) == kAXErrorSuccess && actions) {
+		CFIndex n = CFArrayGetCount(actions);
+		for (CFIndex i = 0; i < n; i++) {
+			CFStringRef a = (CFStringRef)CFArrayGetValueAtIndex(actions, i);
+			if (CFStringCompare(a, kAXPressAction, 0) == kCFCompareEqualTo) {
+				pressable = true;
+				break;
+			}
+		}
+		CFRelease(actions);
+	}
+	return pressable;
+}
+
+// If the matched text lives inside a button (common in web pages: <button><span>),
+// walk up the tree until we find the pressable element.
+static AXUIElementRef pressable_ancestor(AXUIElementRef el) {
+	AXUIElementRef cur = (AXUIElementRef)CFRetain(el);
+	for (int d = 0; d < 10 && cur; d++) {
+		if (element_is_pressable(cur)) return cur;
+		CFTypeRef parent = NULL;
+		AXUIElementRef next = NULL;
+		if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parent) == kAXErrorSuccess && parent) {
+			next = (AXUIElementRef)CFRetain(parent);
+			CFRelease(parent);
+		}
+		CFRelease(cur);
+		cur = next;
+	}
+	if (cur) CFRelease(cur);
+	return NULL;
+}
+
+static AXUIElementRef ax_find(AXUIElementRef el, CFStringRef needle, int depth, int *budget) {
+	if (!el || depth > 80 || *budget <= 0) return NULL;
+	(*budget)--;
+
+	if (element_has_text(el, needle)) {
+		AXUIElementRef target = pressable_ancestor(el);
+		if (target) return target;
+	}
+
+	CFTypeRef children = NULL;
+	if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
+		if (CFGetTypeID(children) == CFArrayGetTypeID()) {
+			CFArrayRef arr = (CFArrayRef)children;
+			CFIndex n = CFArrayGetCount(arr);
+			for (CFIndex i = 0; i < n; i++) {
+				AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+				AXUIElementRef found = ax_find(child, needle, depth + 1, budget);
+				if (found) {
+					CFRelease(children);
+					return found;
+				}
+			}
+		}
+		CFRelease(children);
+	}
+	return NULL;
+}
+
+static int ax_dump_tree(AXUIElementRef el, CFStringRef needle, int depth, int *budget) {
+	if (!el || depth > 80 || *budget <= 0) return 0;
+	(*budget)--;
+	int found = 0;
+
+	CFStringRef attrs[] = {
+		CFSTR("AXTitle"), CFSTR("AXDescription"), CFSTR("AXValue"),
+		CFSTR("AXHelp"), CFSTR("AXIdentifier"), CFSTR("AXLabel")
+	};
+	const char *names[] = {"title", "desc", "value", "help", "id", "label"};
+	int nattrs = (int)(sizeof(attrs) / sizeof(attrs[0]));
+
+	char role[128] = "?";
+	CFTypeRef roleV = NULL;
+	if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &roleV) == kAXErrorSuccess && roleV) {
+		if (CFGetTypeID(roleV) == CFStringGetTypeID())
+			CFStringGetCString((CFStringRef)roleV, role, sizeof(role), kCFStringEncodingUTF8);
+		CFRelease(roleV);
+	}
+
+	for (int i = 0; i < nattrs; i++) {
+		CFTypeRef v = NULL;
+		if (AXUIElementCopyAttributeValue(el, attrs[i], &v) == kAXErrorSuccess && v) {
+			if (CFGetTypeID(v) == CFStringGetTypeID() && cf_str_contains(v, needle)) {
+				char buf[512] = "";
+				CFStringGetCString((CFStringRef)v, buf, sizeof(buf), kCFStringEncodingUTF8);
+				bool press = element_is_pressable(el);
+				bool anc = false;
+				AXUIElementRef p = pressable_ancestor(el);
+				if (p) { anc = true; CFRelease(p); }
+				printf("  AX %s %s=\"%s\" pressable=%d ancestor=%d\n", role, names[i], buf, press, anc);
+				found++;
+			}
+			CFRelease(v);
+		}
+	}
+
+	CFTypeRef children = NULL;
+	if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
+		if (CFGetTypeID(children) == CFArrayGetTypeID()) {
+			CFArrayRef arr = (CFArrayRef)children;
+			CFIndex n = CFArrayGetCount(arr);
+			for (CFIndex i = 0; i < n; i++) {
+				found += ax_dump_tree((AXUIElementRef)CFArrayGetValueAtIndex(arr, i), needle, depth + 1, budget);
+			}
+		}
+		CFRelease(children);
+	}
+	return found;
+}
+
+static int window_pids(pid_t *pids, int max) {
+	CFArrayRef windows = CGWindowListCopyWindowInfo(
+		kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+		kCGNullWindowID);
+	if (!windows) return 0;
+
+	int count = 0;
+	CFIndex n = CFArrayGetCount(windows);
+	pid_t self = getpid();
+	for (CFIndex i = 0; i < n && count < max; i++) {
+		CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
+		CFNumberRef num = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowOwnerPID);
+		if (!num) continue;
+		int pid = 0;
+		if (!CFNumberGetValue(num, kCFNumberIntType, &pid)) continue;
+		if (pid == self) continue;
+		bool seen = false;
+		for (int j = 0; j < count; j++) {
+			if (pids[j] == pid) { seen = true; break; }
+		}
+		if (!seen) pids[count++] = pid;
+	}
+	CFRelease(windows);
+	return count;
+}
+
+// 1 = pressed via accessibility, 0 = not found
+static int ax_press_button(const char *title) {
+	CFStringRef needle = CFStringCreateWithCString(NULL, title, kCFStringEncodingUTF8);
+	if (!needle) return 0;
+
+	pid_t pids[256];
+	int n = window_pids(pids, 256);
+	int result = 0;
+
+	for (int i = 0; i < n && result == 0; i++) {
+		AXUIElementRef app = AXUIElementCreateApplication(pids[i]);
+		if (!app) continue;
+
+		// Nudge Chromium/Electron apps to build their accessibility tree.
+		AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+		AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+
+		int budget = 30000;
+		AXUIElementRef found = ax_find(app, needle, 0, &budget);
+		if (found) {
+			result = (AXUIElementPerformAction(found, kAXPressAction) == kAXErrorSuccess) ? 1 : 0;
+			CFRelease(found);
+		}
+		CFRelease(app);
+	}
+
+	CFRelease(needle);
+	return result;
+}
+
+static void ax_dump(const char *title) {
+	CFStringRef needle = CFStringCreateWithCString(NULL, title, kCFStringEncodingUTF8);
+	if (!needle) return;
+
+	pid_t pids[256];
+	int n = window_pids(pids, 256);
+	int total = 0;
+	for (int i = 0; i < n; i++) {
+		AXUIElementRef app = AXUIElementCreateApplication(pids[i]);
+		if (!app) continue;
+
+		AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+		AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+
+		char name[256] = "";
+		CFTypeRef nm = NULL;
+		if (AXUIElementCopyAttributeValue(app, kAXTitleAttribute, &nm) == kAXErrorSuccess && nm) {
+			if (CFGetTypeID(nm) == CFStringGetTypeID())
+				CFStringGetCString((CFStringRef)nm, name, sizeof(name), kCFStringEncodingUTF8);
+			CFRelease(nm);
+		}
+
+		int before = total;
+		int budget = 60000;
+		total += ax_dump_tree(app, needle, 0, &budget);
+		int matches = total - before;
+		if (matches > 0) printf("app pid=%d name=\"%s\" matches=%d\n", (int)pids[i], name, matches);
+		CFRelease(app);
+	}
+	printf("AX total matches=%d\n", total);
+	CFRelease(needle);
+}
+
+// ------------------------------------------------------------------ clicking
+
+static void click_at_point(double x, double y) {
+	CGEventRef ev = CGEventCreate(NULL);
+	CGPoint saved = CGEventGetLocation(ev);
+	CFRelease(ev);
+
+	CGPoint p = CGPointMake(x, y);
+	CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, p, kCGMouseButtonLeft);
+	CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, p, kCGMouseButtonLeft);
+	CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
+	CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
+	CGEventPost(kCGHIDEventTap, down);
+	usleep(20000);
+	CGEventPost(kCGHIDEventTap, up);
+	CFRelease(down);
+	CFRelease(up);
+
+	// Restore the user's cursor position so the pointer does not jump.
+	CGWarpMouseCursorPosition(saved);
+}
+
+// ------------------------------------------------------------------ OCR
+
+// Returns: 1 found (x,y set), 0 not found, -1 failed, -2 no screen image.
+// When dump is non-zero, prints every recognized string and screen point instead
+// of searching, and returns 1 if the screen could be read.
+static int ocr_scan(const char *text, double *outX, double *outY, int dump) {
+	@autoreleasepool {
+		char path[256];
+		snprintf(path, sizeof(path), "/tmp/sendclick-%d.png", (int)getpid());
+
+		char cmd[512];
+		snprintf(cmd, sizeof(cmd), "screencapture -x -m -o '%s' 2>/dev/null", path);
+		if (system(cmd) != 0) {
+			unlink(path);
+			return -2;
+		}
+
+		CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+			NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+		CGImageSourceRef src = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
+		CGImageRef img = src ? CGImageSourceCreateImageAtIndex(src, 0, NULL) : NULL;
+		if (url) CFRelease(url);
+		if (!img) {
+			if (src) CFRelease(src);
+			unlink(path);
+			return -2;
+		}
+
+		CGRect bounds = CGDisplayBounds(CGMainDisplayID());
+
+		VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
+		VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
+		[req setRecognitionLevel:VNRequestTextRecognitionLevelAccurate];
+		[req setUsesLanguageCorrection:NO];
+
+		NSError *err = nil;
+		int result = 0;
+		if (![handler performRequests:@[req] error:&err]) {
+			result = -1;
+		} else {
+			NSString *needle = text ? [NSString stringWithUTF8String:text] : nil;
+			for (VNRecognizedTextObservation *obs in [req results]) {
+				VNRecognizedText *top = [[obs topCandidates:1] firstObject];
+				if (!top) continue;
+				CGRect bb = [obs boundingBox];
+				double nx = bb.origin.x + bb.size.width / 2.0;
+				double ny = 1.0 - (bb.origin.y + bb.size.height / 2.0);
+				double px = bounds.origin.x + nx * bounds.size.width;
+				double py = bounds.origin.y + ny * bounds.size.height;
+				if (dump) {
+					printf("OCR (%.0f,%.0f) \"%s\"\n", px, py, [[top string] UTF8String]);
+				} else if (needle && [[top string] rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
+					*outX = px;
+					*outY = py;
+					result = 1;
+					break;
+				}
+			}
+		}
+
+		[handler release];
+		[req release];
+		CGImageRelease(img);
+		if (src) CFRelease(src);
+		unlink(path);
+		if (dump && result != -1) result = 1;
+		return result;
+	}
+}
+
+static int ocr_find(const char *text, double *outX, double *outY) {
+	return ocr_scan(text, outX, outY, 0);
+}
 */
 import "C"
 
@@ -13,42 +357,78 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 func main() {
-	delay := flag.Int("delay", 5, "seconds to wait before the first click (position your cursor)")
-	interval := flag.Duration("interval", 5*time.Second, "time between clicks")
+	delay := flag.Int("delay", 2, "seconds to wait before starting")
+	interval := flag.Duration("interval", 2*time.Second, "delay between clicks")
+	title := flag.String("title", "Confirmar", "text/title of the button to click")
+	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
+	debug := flag.Bool("debug", false, "print AX matches and all OCR text, then exit (no clicking)")
 	flag.Parse()
 
 	if C.AXIsProcessTrusted() == 0 {
-		fmt.Fprintln(os.Stderr, "warning: this app needs Accessibility permission to send clicks.")
-		fmt.Fprintln(os.Stderr, "grant it under System Settings > Privacy & Security > Accessibility.")
+		fmt.Fprintln(os.Stderr, "warning: Accessibility permission missing.")
+		fmt.Fprintln(os.Stderr, "  enable it in System Settings > Privacy & Security > Accessibility, then restart.")
+	}
+	if C.CGPreflightScreenCaptureAccess() == false {
+		fmt.Fprintln(os.Stderr, "note: Screen Recording permission is used as an OCR fallback.")
+		fmt.Fprintln(os.Stderr, "  enable it in System Settings > Privacy & Security > Screen Recording.")
+		C.CGRequestScreenCaptureAccess()
 	}
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 
-	fmt.Printf("Move the cursor over the button you want to click.\n")
-	fmt.Printf("First click in %d seconds, then every %s. Press Ctrl+C to stop.\n", *delay, *interval)
+	if *debug {
+		fmt.Printf("=== accessibility matches for %q ===\n", *title)
+		axDebug(*title)
+		fmt.Println("=== OCR text on main display ===")
+		if r := ocrDebug(); r == -2 {
+			fmt.Println("screen capture unavailable (grant Screen Recording).")
+		}
+		return
+	}
 
-	for i := *delay; i > 0; i-- {
-		fmt.Printf("  %d...\n", i)
+	fmt.Printf("Looking for the target button every %s. Press Ctrl+C to stop.\n", *interval)
+
+	if *delay > 0 {
 		select {
 		case <-stop:
-			fmt.Println("stopped before the first click.")
+			fmt.Println("stopped.")
 			return
-		case <-time.After(time.Second):
+		case <-time.After(time.Duration(*delay) * time.Second):
 		}
 	}
 
-	loc := currentCursorPosition()
-	fmt.Printf("Clicking at (%.0f, %.0f) in a loop.\n", float64(loc.x), float64(loc.y))
-
 	clicks := 0
 	for {
-		click(loc)
-		clicks++
-		fmt.Printf("click #%d at (%.0f, %.0f)\n", clicks, float64(loc.x), float64(loc.y))
+		method := ""
+		if axPress(*title) == 1 {
+			method = "accessibility"
+		} else {
+			x, y, r := ocrFind(*title)
+			if r == 1 {
+				clickAt(x, y)
+				method = "ocr"
+			} else if r == -2 {
+				method = "screen-recording-missing"
+			}
+		}
+
+		if method == "accessibility" || method == "ocr" {
+			clicks++
+			fmt.Printf("clicked target button via %s (#%d)\n", method, clicks)
+			if *count > 0 && clicks >= *count {
+				fmt.Printf("reached %d click(s), done.\n", clicks)
+				return
+			}
+		} else if method == "screen-recording-missing" {
+			fmt.Println("target not found via accessibility, and screen capture is unavailable (grant Screen Recording).")
+		} else {
+			fmt.Println("target button not found on screen yet, retrying...")
+		}
 
 		select {
 		case <-stop:
@@ -59,33 +439,31 @@ func main() {
 	}
 }
 
-func click(loc C.CGPoint) {
-	postMouseEvent(C.kCGEventLeftMouseDown, loc)
-	time.Sleep(50 * time.Millisecond)
-	postMouseEvent(C.kCGEventLeftMouseUp, loc)
+func axPress(title string) int {
+	cTitle := C.CString(title)
+	defer C.free(unsafe.Pointer(cTitle))
+	return int(C.ax_press_button(cTitle))
 }
 
-func currentCursorPosition() C.CGPoint {
-	event := C.CGEventCreate(0)
-	if event == 0 {
-		fmt.Fprintln(os.Stderr, "error: could not read the cursor position")
-		os.Exit(1)
-	}
-	defer C.CFRelease(C.CFTypeRef(event))
-
-	return C.CGEventGetLocation(event)
+func ocrFind(text string) (float64, float64, int) {
+	cText := C.CString(text)
+	defer C.free(unsafe.Pointer(cText))
+	var x, y C.double
+	r := int(C.ocr_find(cText, &x, &y))
+	return float64(x), float64(y), r
 }
 
-func postMouseEvent(kind C.CGEventType, loc C.CGPoint) {
-	event := C.CGEventCreateMouseEvent(0, kind, loc, C.kCGMouseButtonLeft)
-	if event == 0 {
-		fmt.Fprintln(os.Stderr, "error: could not create the mouse event")
-		os.Exit(1)
-	}
-	defer C.CFRelease(C.CFTypeRef(event))
+func clickAt(x, y float64) {
+	C.click_at_point(C.double(x), C.double(y))
+}
 
-	// Force a single click so rapid repeats are not merged into a double-click.
-	C.CGEventSetIntegerValueField(event, C.kCGMouseEventClickState, 1)
+func axDebug(title string) {
+	c := C.CString(title)
+	defer C.free(unsafe.Pointer(c))
+	C.ax_dump(c)
+}
 
-	C.CGEventPost(C.kCGHIDEventTap, event)
+func ocrDebug() int {
+	var x, y C.double
+	return int(C.ocr_scan(nil, &x, &y, 1))
 }
