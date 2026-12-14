@@ -9,6 +9,9 @@ It never needs you to position the cursor. `send-click` locates the button in tw
 
 Built for automating repetitive dialogs (e.g. a `Confirmar` button that keeps showing up), but works with any visible, text-labelled button.
 
+## Buiding
+go build -o sk .
+
 ## Requirements
 
 - macOS (uses AppKit, Vision, CoreGraphics and ApplicationServices).
