@@ -282,14 +282,20 @@ static void ax_dump(const char *title) {
 
 // ------------------------------------------------------------------ clicking
 
-static void click_at_point(double x, double y) {
+static int click_at_point(double x, double y) {
 	CGEventRef ev = CGEventCreate(NULL);
+	if (!ev) return 0;
 	CGPoint saved = CGEventGetLocation(ev);
 	CFRelease(ev);
 
 	CGPoint p = CGPointMake(x, y);
 	CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, p, kCGMouseButtonLeft);
 	CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, p, kCGMouseButtonLeft);
+	if (!down || !up) {
+		if (down) CFRelease(down);
+		if (up) CFRelease(up);
+		return 0;
+	}
 	CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
 	CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
 	CGEventPost(kCGHIDEventTap, down);
@@ -298,8 +304,10 @@ static void click_at_point(double x, double y) {
 	CFRelease(down);
 	CFRelease(up);
 
-	// Restore the user's cursor position so the pointer does not jump.
+	// Let the posted mouse-up reach the target before restoring the cursor.
+	usleep(100000);
 	CGWarpMouseCursorPosition(saved);
+	return 1;
 }
 
 // ------------------------------------------------------------------ OCR
@@ -497,8 +505,11 @@ func main() {
 		} else {
 			x, y, r := ocrFind(*title)
 			if r == 1 {
-				clickAt(x, y)
-				method = "ocr"
+				if clickAt(x, y) {
+					method = "ocr"
+				} else {
+					fmt.Fprintln(os.Stderr, "failed to create mouse click events.")
+				}
 			} else if r == -2 {
 				method = "screen-recording-missing"
 			}
@@ -545,8 +556,8 @@ func ocrFind(text string) (float64, float64, int) {
 	return float64(x), float64(y), r
 }
 
-func clickAt(x, y float64) {
-	C.click_at_point(C.double(x), C.double(y))
+func clickAt(x, y float64) bool {
+	return C.click_at_point(C.double(x), C.double(y)) != 0
 }
 
 func axDebug(title string) {
