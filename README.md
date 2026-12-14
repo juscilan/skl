@@ -9,8 +9,14 @@ It never needs you to position the cursor. `send-click` locates the button in tw
 
 Built for automating repetitive dialogs (e.g. a `Confirmar` button that keeps showing up), but works with any visible, text-labelled button.
 
+
+
 ## Buiding
 go build -o sk .
+
+
+
+
 
 ## Requirements
 
@@ -73,7 +79,7 @@ After enabling them the first time, **quit and reopen the terminal** so the perm
 ## Usage
 
 ```sh
-# Click every "Confirmar" button that appears, every 2 seconds, forever
+# Click every "Confirmar" button that appears, every 500ms, forever
 ./send-click
 
 # Match a different label, click once, then exit
@@ -93,8 +99,8 @@ When the button is **not** on screen, `send-click` stays on hold and keeps watch
 | --- | --- | --- | --- |
 | `-title` | string | `Confirmar` | Text/title of the button to click. Matched case-insensitively (exact match first, then substring). |
 | `-count` | int | `0` | Stop after N clicks. `0` runs forever (staying on hold between clicks). |
-| `-delay` | int | `2` | Seconds to wait before starting. |
-| `-interval` | duration | `2s` | How often to check for the button (e.g. `500ms`, `1s`, `2s`). |
+| `-delay` | int | `1` | Seconds to wait before starting. |
+| `-interval` | duration | `500ms` | How often to check for the button (e.g. `250ms`, `500ms`, `1s`). |
 | `-debug` | bool | `false` | Print Accessibility matches and every OCR string on screen (with coordinates), then exit **without clicking**. |
 
 ## Debugging
@@ -119,6 +125,7 @@ Use whatever string the button actually renders and pass it to `-title`. Matchin
 - To avoid pressing the wrong thing, only **button-like** controls are accepted (`AXButton`, `AXLink`, `AXMenuItem`, `AXPopUpButton`, `AXMenuButton`, `AXToggleButton`) — this prevents matching stray text (terminal output, logs) or browser tabs whose long titles merely contain the word. Exact matches are tried before substring matches. When the text lives inside a button, it walks up to the nearest pressable button-like ancestor and performs `AXPress`.
 - If nothing is found, it captures the main display, runs `VNRecognizeTextRequest` (Vision), and clicks the center of the matching text box using `CGEvent` mouse events, restoring your original cursor position afterwards.
 - Chromium/Electron apps are nudged with `AXEnhancedUserInterface` and `AXManualAccessibility` so their accessibility tree is built.
+- Acquires an IOKit `PreventUserIdleDisplaySleep` power assertion while running so the display does not sleep or enter the screensaver.
 
 > Note: the OCR fallback captures the **main display only**. Accessibility covers all displays.
 

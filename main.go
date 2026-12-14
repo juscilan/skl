@@ -2,10 +2,11 @@ package main
 
 /*
 #cgo CFLAGS: -x objective-c
-#cgo LDFLAGS: -framework ApplicationServices -framework CoreGraphics -framework CoreFoundation -framework Foundation -framework Vision -framework ImageIO
+#cgo LDFLAGS: -framework ApplicationServices -framework CoreGraphics -framework CoreFoundation -framework Foundation -framework Vision -framework ImageIO -framework IOKit
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <Vision/Vision.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -441,6 +442,31 @@ static int ocr_scan(const char *text, double *outX, double *outY, int dump) {
 static int ocr_find(const char *text, double *outX, double *outY) {
 	return ocr_scan(text, outX, outY, 0);
 }
+
+// ------------------------------------------------------------------ power
+
+static IOPMAssertionID keep_awake_id = 0;
+
+static int prevent_display_sleep(void) {
+	if (keep_awake_id != 0) return 1;
+	IOReturn r = IOPMAssertionCreateWithName(
+		kIOPMAssertPreventUserIdleDisplaySleep,
+		kIOPMAssertionLevelOn,
+		CFSTR("send-click keeping display awake"),
+		&keep_awake_id);
+	if (r != kIOReturnSuccess) {
+		keep_awake_id = 0;
+		return 0;
+	}
+	return 1;
+}
+
+static void allow_display_sleep(void) {
+	if (keep_awake_id != 0) {
+		IOPMAssertionRelease(keep_awake_id);
+		keep_awake_id = 0;
+	}
+}
 */
 import "C"
 
@@ -456,7 +482,7 @@ import (
 
 func main() {
 	delay := flag.Int("delay", 1, "seconds to wait before starting")
-	interval := flag.Duration("interval", 1*time.Second, "delay between clicks")
+	interval := flag.Duration("interval", 500*time.Millisecond, "delay between clicks")
 	title := flag.String("title", "Confirmar", "text/title of the button to click")
 	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
 	debug := flag.Bool("debug", false, "print AX matches and all OCR text, then exit (no clicking)")
@@ -483,6 +509,12 @@ func main() {
 			fmt.Println("screen capture unavailable (grant Screen Recording).")
 		}
 		return
+	}
+
+	if !preventDisplaySleep() {
+		fmt.Fprintln(os.Stderr, "warning: could not acquire display wake assertion.")
+	} else {
+		defer allowDisplaySleep()
 	}
 
 	fmt.Printf("Looking for the target button every %s. Press Ctrl+C to stop.\n", *interval)
@@ -569,4 +601,12 @@ func axDebug(title string) {
 func ocrDebug() int {
 	var x, y C.double
 	return int(C.ocr_scan(nil, &x, &y, 1))
+}
+
+func preventDisplaySleep() bool {
+	return C.prevent_display_sleep() == 1
+}
+
+func allowDisplaySleep() {
+	C.allow_display_sleep()
 }
