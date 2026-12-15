@@ -98,6 +98,7 @@ When the button is **not** on screen, `send-click` stays on hold and keeps watch
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `-title` | string | `Confirmar` | Text/title of the button to click. Matched case-insensitively (exact match first, then substring). |
+| `-domain` | string | `facebook.com` | Only click inside browser windows whose active page matches this domain (empty `""` matches any window). |
 | `-count` | int | `0` | Stop after N clicks. `0` runs forever (staying on hold between clicks). |
 | `-delay` | int | `1` | Seconds to wait before starting. |
 | `-interval` | duration | `500ms` | How often to check for the button (e.g. `250ms`, `500ms`, `1s`). |

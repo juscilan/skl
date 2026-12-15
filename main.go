@@ -50,6 +50,99 @@ static bool element_has_text(AXUIElementRef el, CFStringRef needle, int exact) {
 	return false;
 }
 
+static bool ax_role_equals(AXUIElementRef el, CFStringRef expected) {
+	CFTypeRef r = NULL;
+	if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &r) != kAXErrorSuccess || !r) return false;
+	bool ok = (CFGetTypeID(r) == CFStringGetTypeID()) &&
+		(CFStringCompare((CFStringRef)r, expected, 0) == kCFCompareEqualTo);
+	CFRelease(r);
+	return ok;
+}
+
+static bool ax_is_true(AXUIElementRef el, CFStringRef attr) {
+	CFTypeRef v = NULL;
+	bool res = false;
+	if (AXUIElementCopyAttributeValue(el, attr, &v) == kAXErrorSuccess && v) {
+		if (CFGetTypeID(v) == CFBooleanGetTypeID())
+			res = CFBooleanGetValue((CFBooleanRef)v);
+		CFRelease(v);
+	}
+	return res;
+}
+
+static bool ax_get_rect(AXUIElementRef el, CGRect *out) {
+	CFTypeRef posV = NULL, sizeV = NULL;
+	CGPoint pt = CGPointZero;
+	CGSize sz = CGSizeZero;
+	bool ok = false;
+	if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &posV) == kAXErrorSuccess && posV &&
+	    AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sizeV) == kAXErrorSuccess && sizeV) {
+		if (CFGetTypeID(posV) == AXValueGetTypeID() && CFGetTypeID(sizeV) == AXValueGetTypeID()) {
+			ok = AXValueGetValue((AXValueRef)posV, kAXValueCGPointType, &pt) &&
+			     AXValueGetValue((AXValueRef)sizeV, kAXValueCGSizeType, &sz);
+		}
+	}
+	if (posV) CFRelease(posV);
+	if (sizeV) CFRelease(sizeV);
+	if (ok) *out = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+	return ok;
+}
+
+static bool ax_webarea_visible(AXUIElementRef el) {
+	if (ax_is_true(el, CFSTR("AXHidden"))) return false;
+	CFTypeRef sizeV = NULL;
+	if (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sizeV) == kAXErrorSuccess && sizeV) {
+		CGSize sz = CGSizeZero;
+		bool hasSize = (CFGetTypeID(sizeV) == AXValueGetTypeID()) &&
+			AXValueGetValue((AXValueRef)sizeV, kAXValueCGSizeType, &sz);
+		CFRelease(sizeV);
+		if (hasSize && (sz.width <= 1.0 || sz.height <= 1.0)) return false;
+	}
+	return true;
+}
+
+static bool url_matches_domain(CFTypeRef val, const char *domain_cstr) {
+	if (!domain_cstr || domain_cstr[0] == '\0') return true;
+	if (!val) return false;
+
+	@autoreleasepool {
+		NSURL *url = nil;
+		CFTypeID tid = CFGetTypeID(val);
+		if (tid == CFURLGetTypeID()) {
+			url = (NSURL *)val;
+		} else if (tid == CFStringGetTypeID()) {
+			NSString *s = [(NSString *)val stringByTrimmingCharactersInSet:
+				[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+			if ([s length] == 0) return false;
+			url = [NSURL URLWithString:s];
+		} else {
+			return false;
+		}
+		if (!url) return false;
+
+		NSString *scheme = [[url scheme] lowercaseString];
+		if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) {
+			return false;
+		}
+		NSString *host = [[url host] lowercaseString];
+		if (!host || [host length] == 0) return false;
+
+		NSString *domain = [[NSString stringWithUTF8String:domain_cstr] lowercaseString];
+		if ([host isEqualToString:domain]) return true;
+		NSString *suffix = [@"." stringByAppendingString:domain];
+		return [host hasSuffix:suffix];
+	}
+}
+
+static int url_str_matches_domain(const char *raw_url, const char *domain) {
+	if (!raw_url) return 0;
+	CFStringRef s = CFStringCreateWithCString(NULL, raw_url, kCFStringEncodingUTF8);
+	if (!s) return 0;
+	bool ok = url_matches_domain(s, domain);
+	CFRelease(s);
+	return ok ? 1 : 0;
+}
+
 static bool element_is_pressable(AXUIElementRef el) {
 	CFArrayRef actions = NULL;
 	bool pressable = false;
@@ -213,11 +306,94 @@ static int window_pids(pid_t *pids, int max) {
 	return count;
 }
 
+static void ax_collect_webareas(AXUIElementRef el, const char *domain, int depth, int *budget,
+                                AXUIElementRef *out, int *out_count, int max_out) {
+	if (!el || depth > 40 || *budget <= 0 || *out_count >= max_out) return;
+	(*budget)--;
+
+	if (ax_role_equals(el, CFSTR("AXWebArea"))) {
+		if (ax_webarea_visible(el)) {
+			CFTypeRef urlVal = NULL;
+			if (AXUIElementCopyAttributeValue(el, kAXURLAttribute, &urlVal) == kAXErrorSuccess && urlVal) {
+				if (url_matches_domain(urlVal, domain)) {
+					out[(*out_count)++] = (AXUIElementRef)CFRetain(el);
+				}
+				CFRelease(urlVal);
+			}
+		}
+		// Stop at top-level AXWebArea so embedded iframes do not match.
+		return;
+	}
+
+	if (ax_role_equals(el, CFSTR("AXToolbar")) || ax_role_equals(el, CFSTR("AXMenuBar"))) {
+		return;
+	}
+
+	CFTypeRef children = NULL;
+	if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
+		if (CFGetTypeID(children) == CFArrayGetTypeID()) {
+			CFArrayRef arr = (CFArrayRef)children;
+			CFIndex n = CFArrayGetCount(arr);
+			for (CFIndex i = 0; i < n && *budget > 0 && *out_count < max_out; i++) {
+				ax_collect_webareas((AXUIElementRef)CFArrayGetValueAtIndex(arr, i),
+					domain, depth + 1, budget, out, out_count, max_out);
+			}
+		}
+		CFRelease(children);
+	}
+}
+
+static bool ax_window_matches_domain(AXUIElementRef win, const char *domain,
+                                     AXUIElementRef *webareas, int *n_webareas, int max_webareas) {
+	*n_webareas = 0;
+	if (ax_is_true(win, CFSTR("AXMinimized"))) return false;
+
+	int budget = 8000;
+	ax_collect_webareas(win, domain, 0, &budget, webareas, n_webareas, max_webareas);
+	if (*n_webareas > 0) return true;
+
+	CFTypeRef doc = NULL;
+	bool docMatch = false;
+	if (AXUIElementCopyAttributeValue(win, kAXDocumentAttribute, &doc) == kAXErrorSuccess && doc) {
+		docMatch = url_matches_domain(doc, domain);
+		CFRelease(doc);
+	}
+	return docMatch;
+}
+
+static AXUIElementRef ax_find_dialog_match(AXUIElementRef el, CFStringRef needle, int depth, int *budget, int exact) {
+	if (!el || depth > 3 || *budget <= 0) return NULL;
+	(*budget)--;
+
+	if (depth > 0 && (ax_role_equals(el, CFSTR("AXSheet")) || ax_role_equals(el, CFSTR("AXDialog")))) {
+		return ax_find(el, needle, 0, budget, exact);
+	}
+
+	CFTypeRef children = NULL;
+	if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
+		if (CFGetTypeID(children) == CFArrayGetTypeID()) {
+			CFArrayRef arr = (CFArrayRef)children;
+			CFIndex n = CFArrayGetCount(arr);
+			for (CFIndex i = 0; i < n; i++) {
+				AXUIElementRef found = ax_find_dialog_match(
+					(AXUIElementRef)CFArrayGetValueAtIndex(arr, i), needle, depth + 1, budget, exact);
+				if (found) {
+					CFRelease(children);
+					return found;
+				}
+			}
+		}
+		CFRelease(children);
+	}
+	return NULL;
+}
+
 // 1 = pressed via accessibility, 0 = not found
-static int ax_press_button(const char *title) {
+static int ax_press_button(const char *title, const char *domain) {
 	CFStringRef needle = CFStringCreateWithCString(NULL, title, kCFStringEncodingUTF8);
 	if (!needle) return 0;
 
+	bool hasDomain = (domain != NULL && domain[0] != '\0');
 	pid_t pids[256];
 	int n = window_pids(pids, 256);
 	int result = 0;
@@ -234,11 +410,43 @@ static int ax_press_button(const char *title) {
 			AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
 			AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
 
-			int budget = 40000;
-			AXUIElementRef found = ax_find(app, needle, 0, &budget, exact);
-			if (found) {
-				if (AXUIElementPerformAction(found, kAXPressAction) == kAXErrorSuccess) result = 1;
-				CFRelease(found);
+			if (!hasDomain) {
+				int budget = 40000;
+				AXUIElementRef found = ax_find(app, needle, 0, &budget, exact);
+				if (found) {
+					if (AXUIElementPerformAction(found, kAXPressAction) == kAXErrorSuccess) result = 1;
+					CFRelease(found);
+				}
+			} else {
+				CFTypeRef winsRef = NULL;
+				if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+					if (CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+						CFArrayRef wins = (CFArrayRef)winsRef;
+						CFIndex nw = CFArrayGetCount(wins);
+						for (CFIndex w = 0; w < nw && result == 0; w++) {
+							AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(wins, w);
+							AXUIElementRef webareas[16];
+							int nwa = 0;
+							if (!ax_window_matches_domain(win, domain, webareas, &nwa, 16)) continue;
+
+							int budget = 40000;
+							AXUIElementRef found = NULL;
+							for (int k = 0; k < nwa && !found; k++) {
+								found = ax_find(webareas[k], needle, 0, &budget, exact);
+							}
+							if (!found) {
+								found = ax_find_dialog_match(win, needle, 0, &budget, exact);
+							}
+							for (int k = 0; k < nwa; k++) CFRelease(webareas[k]);
+
+							if (found) {
+								if (AXUIElementPerformAction(found, kAXPressAction) == kAXErrorSuccess) result = 1;
+								CFRelease(found);
+							}
+						}
+					}
+					CFRelease(winsRef);
+				}
 			}
 			CFRelease(app);
 		}
@@ -248,10 +456,11 @@ static int ax_press_button(const char *title) {
 	return result;
 }
 
-static void ax_dump(const char *title) {
+static void ax_dump(const char *title, const char *domain) {
 	CFStringRef needle = CFStringCreateWithCString(NULL, title, kCFStringEncodingUTF8);
 	if (!needle) return;
 
+	bool hasDomain = (domain != NULL && domain[0] != '\0');
 	pid_t pids[256];
 	int n = window_pids(pids, 256);
 	int total = 0;
@@ -271,8 +480,31 @@ static void ax_dump(const char *title) {
 		}
 
 		int before = total;
-		int budget = 60000;
-		total += ax_dump_tree(app, needle, 0, &budget);
+		if (!hasDomain) {
+			int budget = 60000;
+			total += ax_dump_tree(app, needle, 0, &budget);
+		} else {
+			CFTypeRef winsRef = NULL;
+			if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+				if (CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+					CFArrayRef wins = (CFArrayRef)winsRef;
+					CFIndex nw = CFArrayGetCount(wins);
+					for (CFIndex w = 0; w < nw; w++) {
+						AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(wins, w);
+						AXUIElementRef webareas[16];
+						int nwa = 0;
+						if (!ax_window_matches_domain(win, domain, webareas, &nwa, 16)) continue;
+						printf("matched window pid=%d app=\"%s\" webareas=%d\n", (int)pids[i], name, nwa);
+						int budget = 60000;
+						for (int k = 0; k < nwa; k++) {
+							total += ax_dump_tree(webareas[k], needle, 0, &budget);
+							CFRelease(webareas[k]);
+						}
+					}
+				}
+				CFRelease(winsRef);
+			}
+		}
 		int matches = total - before;
 		if (matches > 0) printf("app pid=%d name=\"%s\" matches=%d\n", (int)pids[i], name, matches);
 		CFRelease(app);
@@ -361,11 +593,117 @@ static bool point_in_owned_window(double x, double y, pid_t *owners, int nowners
 	return inside;
 }
 
+typedef struct {
+	pid_t pid;
+	CGRect rect;
+} DomainRect;
+
+static int collect_domain_rects(const char *domain, DomainRect *out, int max_out) {
+	if (!domain || domain[0] == '\0') return 0;
+	pid_t pids[256];
+	int n = window_pids(pids, 256);
+	int count = 0;
+	for (int i = 0; i < n && count < max_out; i++) {
+		AXUIElementRef app = AXUIElementCreateApplication(pids[i]);
+		if (!app) continue;
+
+		AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+		AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+
+		CFTypeRef winsRef = NULL;
+		if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+			if (CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+				CFArrayRef wins = (CFArrayRef)winsRef;
+				CFIndex nw = CFArrayGetCount(wins);
+				for (CFIndex w = 0; w < nw && count < max_out; w++) {
+					AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(wins, w);
+					AXUIElementRef webareas[16];
+					int nwa = 0;
+					bool match = ax_window_matches_domain(win, domain, webareas, &nwa, 16);
+					for (int k = 0; k < nwa; k++) CFRelease(webareas[k]);
+					if (!match) continue;
+
+					CGRect r;
+					if (ax_get_rect(win, &r) && r.size.width > 1.0 && r.size.height > 1.0) {
+						out[count].pid = pids[i];
+						out[count].rect = r;
+						count++;
+					}
+				}
+			}
+			CFRelease(winsRef);
+		}
+		CFRelease(app);
+	}
+	return count;
+}
+
+static bool point_in_visible_domain_window(double x, double y, const DomainRect *rects, int nrects) {
+	if (nrects <= 0) return false;
+	CGPoint pt = CGPointMake(x, y);
+	bool inAny = false;
+	for (int i = 0; i < nrects; i++) {
+		if (CGRectContainsPoint(rects[i].rect, pt)) {
+			inAny = true;
+			break;
+		}
+	}
+	if (!inAny) return false;
+
+	CFArrayRef windows = CGWindowListCopyWindowInfo(
+		kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+	if (!windows) return false;
+
+	bool visibleMatch = false;
+	CFIndex n = CFArrayGetCount(windows);
+	for (CFIndex i = 0; i < n; i++) {
+		CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
+		CFNumberRef layerNum = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowLayer);
+		int layer = 0;
+		if (layerNum && CFNumberGetValue(layerNum, kCFNumberIntType, &layer) && layer != 0) continue;
+
+		CFNumberRef alphaNum = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowAlpha);
+		double alpha = 1.0;
+		if (alphaNum && CFNumberGetValue(alphaNum, kCFNumberDoubleType, &alpha) && alpha <= 0.01) continue;
+
+		CFDictionaryRef b = (CFDictionaryRef)CFDictionaryGetValue(info, kCGWindowBounds);
+		if (!b) continue;
+		CGRect r;
+		if (!CGRectMakeWithDictionaryRepresentation(b, &r)) continue;
+		if (!CGRectContainsPoint(r, pt)) continue;
+
+		// First (topmost) normal window covering (x, y) must belong to a matching domain window.
+		CFNumberRef pidNum = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowOwnerPID);
+		int pid = 0;
+		if (pidNum && CFNumberGetValue(pidNum, kCFNumberIntType, &pid)) {
+			for (int k = 0; k < nrects; k++) {
+				if (rects[k].pid == pid && CGRectContainsPoint(rects[k].rect, pt)) {
+					visibleMatch = true;
+					break;
+				}
+			}
+		}
+		break;
+	}
+	CFRelease(windows);
+	return visibleMatch;
+}
+
 // Returns: 1 found (x,y set), 0 not found, -1 failed, -2 no screen image.
 // When dump is non-zero, prints every recognized string and screen point instead
 // of searching, and returns 1 if the screen could be read.
-static int ocr_scan(const char *text, double *outX, double *outY, int dump) {
+static int ocr_scan(const char *text, double *outX, double *outY, int dump, const char *domain) {
 	@autoreleasepool {
+		bool hasDomain = (domain != NULL && domain[0] != '\0');
+		DomainRect domainRects[64];
+		int nDomainRects = 0;
+		if (hasDomain) {
+			nDomainRects = collect_domain_rects(domain, domainRects, 64);
+			if (!dump && nDomainRects == 0) {
+				return 0;
+			}
+		}
+
 		char path[256];
 		snprintf(path, sizeof(path), "/tmp/sendclick-%d.png", (int)getpid());
 
@@ -411,14 +749,17 @@ static int ocr_scan(const char *text, double *outX, double *outY, int dump) {
 				double px = bounds.origin.x + nx * bounds.size.width;
 				double py = bounds.origin.y + ny * bounds.size.height;
 				if (dump) {
-					printf("OCR (%.0f,%.0f) \"%s\"\n", px, py, [[top string] UTF8String]);
+					const char *tag = (hasDomain && point_in_visible_domain_window(px, py, domainRects, nDomainRects)) ? " [domain]" : "";
+					printf("OCR (%.0f,%.0f)%s \"%s\"\n", px, py, tag, [[top string] UTF8String]);
 				} else if (needle) {
 					NSString *s = [top string];
 					if ([s rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
 						// Reject hits where the word is buried inside a long line (shell prompt,
 						// command line, log output, status text). Real button labels are short.
 						NSUInteger tl = [s length], nl = [needle length];
-						if (tl <= nl * 2 + 16 && !point_in_owned_window(px, py, owners, nowners)) {
+						if (tl <= nl * 2 + 16 &&
+						    !point_in_owned_window(px, py, owners, nowners) &&
+						    (!hasDomain || point_in_visible_domain_window(px, py, domainRects, nDomainRects))) {
 							*outX = px;
 							*outY = py;
 							result = 1;
@@ -439,8 +780,8 @@ static int ocr_scan(const char *text, double *outX, double *outY, int dump) {
 	}
 }
 
-static int ocr_find(const char *text, double *outX, double *outY) {
-	return ocr_scan(text, outX, outY, 0);
+static int ocr_find(const char *text, double *outX, double *outY, const char *domain) {
+	return ocr_scan(text, outX, outY, 0, domain);
 }
 
 // ------------------------------------------------------------------ power
@@ -475,18 +816,39 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
+func normalizeDomain(raw string) string {
+	d := strings.TrimSpace(strings.ToLower(raw))
+	if d == "" {
+		return ""
+	}
+	if i := strings.Index(d, "://"); i >= 0 {
+		d = d[i+3:]
+	}
+	if i := strings.IndexAny(d, "/?#"); i >= 0 {
+		d = d[:i]
+	}
+	if i := strings.IndexByte(d, ':'); i >= 0 {
+		d = d[:i]
+	}
+	return strings.Trim(d, ".")
+}
+
 func main() {
 	delay := flag.Int("delay", 1, "seconds to wait before starting")
 	interval := flag.Duration("interval", 500*time.Millisecond, "delay between clicks")
 	title := flag.String("title", "Confirmar", "text/title of the button to click")
+	domainFlag := flag.String("domain", "facebook.com", "only click inside browser windows on this domain (empty = any)")
 	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
 	debug := flag.Bool("debug", false, "print AX matches and all OCR text, then exit (no clicking)")
 	flag.Parse()
+
+	domain := normalizeDomain(*domainFlag)
 
 	if C.AXIsProcessTrusted() == 0 {
 		fmt.Fprintln(os.Stderr, "warning: Accessibility permission missing.")
@@ -502,10 +864,14 @@ func main() {
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 
 	if *debug {
-		fmt.Printf("=== accessibility matches for %q ===\n", *title)
-		axDebug(*title)
+		if domain != "" {
+			fmt.Printf("=== accessibility matches for %q (domain: %q) ===\n", *title, domain)
+		} else {
+			fmt.Printf("=== accessibility matches for %q ===\n", *title)
+		}
+		axDebug(*title, domain)
 		fmt.Println("=== OCR text on main display ===")
-		if r := ocrDebug(); r == -2 {
+		if r := ocrDebug(domain); r == -2 {
 			fmt.Println("screen capture unavailable (grant Screen Recording).")
 		}
 		return
@@ -517,7 +883,11 @@ func main() {
 		defer allowDisplaySleep()
 	}
 
-	fmt.Printf("Looking for the target button every %s. Press Ctrl+C to stop.\n", *interval)
+	if domain != "" {
+		fmt.Printf("Looking for the target button every %s (domain: %s). Press Ctrl+C to stop.\n", *interval, domain)
+	} else {
+		fmt.Printf("Looking for the target button every %s. Press Ctrl+C to stop.\n", *interval)
+	}
 
 	if *delay > 0 {
 		select {
@@ -532,10 +902,10 @@ func main() {
 	waiting := false
 	for {
 		method := ""
-		if axPress(*title) == 1 {
+		if axPress(*title, domain) == 1 {
 			method = "accessibility"
 		} else {
-			x, y, r := ocrFind(*title)
+			x, y, r := ocrFind(*title, domain)
 			if r == 1 {
 				if clickAt(x, y) {
 					method = "ocr"
@@ -561,7 +931,11 @@ func main() {
 				waiting = true
 			}
 		} else if !waiting {
-			fmt.Printf("standing by, waiting for a %q button to appear...\n", *title)
+			if domain != "" {
+				fmt.Printf("standing by, waiting for a %q button on %s to appear...\n", *title, domain)
+			} else {
+				fmt.Printf("standing by, waiting for a %q button to appear...\n", *title)
+			}
 			waiting = true
 		}
 
@@ -574,17 +948,21 @@ func main() {
 	}
 }
 
-func axPress(title string) int {
+func axPress(title, domain string) int {
 	cTitle := C.CString(title)
 	defer C.free(unsafe.Pointer(cTitle))
-	return int(C.ax_press_button(cTitle))
+	cDomain := C.CString(domain)
+	defer C.free(unsafe.Pointer(cDomain))
+	return int(C.ax_press_button(cTitle, cDomain))
 }
 
-func ocrFind(text string) (float64, float64, int) {
+func ocrFind(text, domain string) (float64, float64, int) {
 	cText := C.CString(text)
 	defer C.free(unsafe.Pointer(cText))
+	cDomain := C.CString(domain)
+	defer C.free(unsafe.Pointer(cDomain))
 	var x, y C.double
-	r := int(C.ocr_find(cText, &x, &y))
+	r := int(C.ocr_find(cText, &x, &y, cDomain))
 	return float64(x), float64(y), r
 }
 
@@ -592,15 +970,27 @@ func clickAt(x, y float64) bool {
 	return C.click_at_point(C.double(x), C.double(y)) != 0
 }
 
-func axDebug(title string) {
+func axDebug(title, domain string) {
 	c := C.CString(title)
 	defer C.free(unsafe.Pointer(c))
-	C.ax_dump(c)
+	cDomain := C.CString(domain)
+	defer C.free(unsafe.Pointer(cDomain))
+	C.ax_dump(c, cDomain)
 }
 
-func ocrDebug() int {
+func ocrDebug(domain string) int {
+	cDomain := C.CString(domain)
+	defer C.free(unsafe.Pointer(cDomain))
 	var x, y C.double
-	return int(C.ocr_scan(nil, &x, &y, 1))
+	return int(C.ocr_scan(nil, &x, &y, 1, cDomain))
+}
+
+func urlMatchesDomain(rawURL, domain string) bool {
+	cURL := C.CString(rawURL)
+	defer C.free(unsafe.Pointer(cURL))
+	cDomain := C.CString(domain)
+	defer C.free(unsafe.Pointer(cDomain))
+	return C.url_str_matches_domain(cURL, cDomain) == 1
 }
 
 func preventDisplaySleep() bool {
