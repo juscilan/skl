@@ -532,13 +532,53 @@ static int click_at_point(double x, double y) {
 	CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
 	CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
 	CGEventPost(kCGHIDEventTap, down);
-	usleep(20000);
+	usleep(2000);
 	CGEventPost(kCGHIDEventTap, up);
 	CFRelease(down);
 	CFRelease(up);
 
 	// Let the posted mouse-up reach the target before restoring the cursor.
-	usleep(100000);
+	usleep(10000);
+	CGWarpMouseCursorPosition(saved);
+	return 1;
+}
+
+static int swipe_left(void) {
+	CGEventRef ev0 = CGEventCreate(NULL);
+	if (!ev0) return 0;
+	CGPoint saved = CGEventGetLocation(ev0);
+	CFRelease(ev0);
+
+	CGRect screen = CGDisplayBounds(CGMainDisplayID());
+	CGPoint from = CGPointMake(screen.origin.x + screen.size.width * 0.75,
+		screen.origin.y + screen.size.height * 0.5);
+	CGPoint to = CGPointMake(screen.origin.x + screen.size.width * 0.25, from.y);
+	int steps = 20;
+
+	CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, from, kCGMouseButtonLeft);
+	if (!down) return 0;
+	CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
+	CGEventPost(kCGHIDEventTap, down);
+
+	for (int i = 1; i <= steps; i++) {
+		double t = (double)i / steps;
+		CGPoint p = CGPointMake(from.x + (to.x - from.x) * t, from.y);
+		CGEventRef drag = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged, p, kCGMouseButtonLeft);
+		if (drag) {
+			CGEventPost(kCGHIDEventTap, drag);
+			CFRelease(drag);
+		}
+		usleep(10000);
+	}
+
+	CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, to, kCGMouseButtonLeft);
+	if (up) {
+		CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
+		CGEventPost(kCGHIDEventTap, up);
+		CFRelease(up);
+	}
+	CFRelease(down);
+	usleep(10000);
 	CGWarpMouseCursorPosition(saved);
 	return 1;
 }
@@ -689,7 +729,7 @@ static bool point_in_visible_domain_window(double x, double y, const DomainRect 
 	return visibleMatch;
 }
 
-// Meta CSS-elides long button labels ("Adicionar aos amigos" renders as
+// Sites CSS-elide button labels ("Adicionar aos amigos" renders as
 // "Adicionar aos ami..."), so OCR can see a truncated form of the full text.
 // Accept a normal substring match, or a prefix match when either side ends in
 // an ellipsis. Short strings are excluded so unrelated text is not matched.
@@ -889,8 +929,8 @@ func quoteTitles(titles []string) string {
 func main() {
 	delay := flag.Int("delay", 1, "seconds to wait before starting")
 	interval := flag.Duration("interval", 500*time.Millisecond, "delay between clicks")
-	titles := &titlesFlag{values: []string{"Confirmar", "Adicionar"}}
-	flag.Var(titles, "title", "text/title of a button to click (repeatable; defaults: Confirmar, Adicionar)")
+	titles := &titlesFlag{values: []string{"Confirmar", "Adicionar aos"}}
+	flag.Var(titles, "title", "text/title of a button to click (repeatable; defaults: Confirmar, Adicionar aos)")
 	domainFlag := flag.String("domain", "facebook.com", "only click inside browser windows on this domain (empty = any)")
 	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
 	debug := flag.Bool("debug", false, "print AX matches and all OCR text, then exit (no clicking)")
@@ -979,6 +1019,7 @@ func main() {
 				lastStatus = "screen-recording-missing"
 			}
 		default:
+			swipeLeft()
 			if lastStatus != "waiting" {
 				if domain != "" {
 					fmt.Printf("standing by, waiting for %s on %s to appear...\n", targets, domain)
@@ -1036,6 +1077,10 @@ func ocrFind(text, domain string) (float64, float64, int) {
 
 func clickAt(x, y float64) bool {
 	return C.click_at_point(C.double(x), C.double(y)) != 0
+}
+
+func swipeLeft() bool {
+	return C.swipe_left() != 0
 }
 
 func axDebug(title, domain string) {

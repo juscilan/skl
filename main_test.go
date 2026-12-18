@@ -25,8 +25,8 @@ func TestNormalizeDomain(t *testing.T) {
 }
 
 func TestTitlesFlag(t *testing.T) {
-	f := &titlesFlag{values: []string{"Confirmar", "Adicionar aos amigos"}}
-	if got, want := f.String(), "Confirmar, Adicionar aos amigos"; got != want {
+	f := &titlesFlag{values: []string{"Confirmar", "Adicionar aos"}}
+	if got, want := f.String(), "Confirmar, Adicionar aos"; got != want {
 		t.Errorf("String() = %q, want %q", got, want)
 	}
 
@@ -46,7 +46,7 @@ func TestQuoteTitles(t *testing.T) {
 		want string
 	}{
 		{[]string{"Confirmar"}, `"Confirmar"`},
-		{[]string{"Confirmar", "Adicionar aos amigos"}, `"Confirmar" or "Adicionar aos amigos"`},
+		{[]string{"Confirmar", "Adicionar aos"}, `"Confirmar" or "Adicionar aos"`},
 		{[]string{"A", "B", "C"}, `"A", "B" or "C"`},
 		{nil, ""},
 	}
