@@ -95,7 +95,7 @@ After enabling them the first time, **quit and reopen the terminal** so the perm
 
 Stop at any time with `Ctrl+C`.
 
-When none of the target buttons is on screen, `send-click` stays on hold and keeps watching silently, waiting for the next matching button to appear. It prints `standing by, waiting for "..." to appear...` once, then clicks automatically as soon as a button shows up.
+When none of the target buttons is on screen, `send-click` stays on hold and keeps watching silently, waiting for the next matching button to appear. On `facebook.com`, it also clicks the carousel next chevron instead of dragging. It prints `standing by, waiting for "..." to appear...` once, then clicks automatically as soon as a button shows up.
 
 ### Flags
 

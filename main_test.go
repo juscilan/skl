@@ -12,7 +12,7 @@ func TestNormalizeDomain(t *testing.T) {
 	}{
 		{"facebook.com", "facebook.com"},
 		{"  FACEBOOK.COM  ", "facebook.com"},
-		{"https://www.facebook.com/groups/123?ref=share", "www.facebook.com"},
+		{"https://www.facebook.com/groups/123?ref=share", "facebook.com"},
 		{"http://facebook.com:8080/path", "facebook.com"},
 		{".facebook.com.", "facebook.com"},
 		{"", ""},

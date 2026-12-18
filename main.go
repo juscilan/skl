@@ -13,6 +13,7 @@ package main
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <math.h>
 #include <sys/sysctl.h>
 
 // ------------------------------------------------------------------ helpers
@@ -543,46 +544,6 @@ static int click_at_point(double x, double y) {
 	return 1;
 }
 
-static int swipe_left(void) {
-	CGEventRef ev0 = CGEventCreate(NULL);
-	if (!ev0) return 0;
-	CGPoint saved = CGEventGetLocation(ev0);
-	CFRelease(ev0);
-
-	CGRect screen = CGDisplayBounds(CGMainDisplayID());
-	CGPoint from = CGPointMake(screen.origin.x + screen.size.width * 0.75,
-		screen.origin.y + screen.size.height * 0.5);
-	CGPoint to = CGPointMake(screen.origin.x + screen.size.width * 0.25, from.y);
-	int steps = 20;
-
-	CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, from, kCGMouseButtonLeft);
-	if (!down) return 0;
-	CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
-	CGEventPost(kCGHIDEventTap, down);
-
-	for (int i = 1; i <= steps; i++) {
-		double t = (double)i / steps;
-		CGPoint p = CGPointMake(from.x + (to.x - from.x) * t, from.y);
-		CGEventRef drag = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged, p, kCGMouseButtonLeft);
-		if (drag) {
-			CGEventPost(kCGHIDEventTap, drag);
-			CFRelease(drag);
-		}
-		usleep(10000);
-	}
-
-	CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, to, kCGMouseButtonLeft);
-	if (up) {
-		CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
-		CGEventPost(kCGHIDEventTap, up);
-		CFRelease(up);
-	}
-	CFRelease(down);
-	usleep(10000);
-	CGWarpMouseCursorPosition(saved);
-	return 1;
-}
-
 // ------------------------------------------------------------------ OCR
 
 static pid_t parent_of(pid_t pid) {
@@ -676,6 +637,177 @@ static int collect_domain_rects(const char *domain, DomainRect *out, int max_out
 		CFRelease(app);
 	}
 	return count;
+}
+
+static bool gray_pixel(const unsigned char *gray, size_t w, size_t h, size_t row,
+                       int x, int y, int *out) {
+	if (x < 0 || y < 0 || (size_t)x >= w || (size_t)y >= h) return false;
+	*out = gray[(size_t)y * row + (size_t)x];
+	return true;
+}
+
+static int find_facebook_next_arrow(const char *domain, double *outX, double *outY) {
+	if (!domain || strcmp(domain, "facebook.com") != 0) return 0;
+
+	DomainRect rects[64];
+	int nrects = collect_domain_rects(domain, rects, 64);
+	if (nrects <= 0) return 0;
+
+	CGRect displayRect = CGDisplayBounds(CGMainDisplayID());
+	if (displayRect.size.width <= 0 || displayRect.size.height <= 0) return 0;
+
+	char path[256];
+	snprintf(path, sizeof(path), "/tmp/sendclick-arrow-%d.png", (int)getpid());
+	char cmd[512];
+	snprintf(cmd, sizeof(cmd), "screencapture -x -m -o '%s' 2>/dev/null", path);
+	if (system(cmd) != 0) {
+		unlink(path);
+		return 0;
+	}
+
+	CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+		NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+	CGImageSourceRef src = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
+	CGImageRef image = src ? CGImageSourceCreateImageAtIndex(src, 0, NULL) : NULL;
+	if (url) CFRelease(url);
+	if (!image) {
+		if (src) CFRelease(src);
+		unlink(path);
+		return 0;
+	}
+	if (src) CFRelease(src);
+	unlink(path);
+
+	size_t w = CGImageGetWidth(image);
+	size_t h = CGImageGetHeight(image);
+	if (w == 0 || h == 0) {
+		CGImageRelease(image);
+		return 0;
+	}
+
+	size_t row = w;
+	unsigned char *gray = (unsigned char *)malloc(row * h);
+	CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceGray();
+	CGContextRef ctx = NULL;
+	if (gray && colorSpace) {
+		ctx = CGBitmapContextCreate(gray, w, h, 8, row, colorSpace, (CGBitmapInfo)kCGImageAlphaNone);
+	}
+	CGColorSpaceRelease(colorSpace);
+	if (!ctx) {
+		free(gray);
+		CGImageRelease(image);
+		return 0;
+	}
+	CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), image);
+	CGContextRelease(ctx);
+	CGImageRelease(image);
+
+	double dispScaleX = (double)w / displayRect.size.width;
+	double dispScaleY = (double)h / displayRect.size.height;
+	int sizes[] = {16, 20, 24, 28, 32, 40, 48};
+	int step = 4;
+	double bestScore = -1.0;
+	int bestX = -1, bestY = -1;
+
+	for (int si = 0; si < (int)(sizeof(sizes) / sizeof(sizes[0])); si++) {
+		int size = sizes[si];
+		double unit = (double)size / 24.0;
+		int xs[128], ys[128], n = 0, half = 0;
+		double ax = 9.209, ay = 5.207, bx = 16.0, by = 12.0, cx = 9.209, cy = 18.793;
+
+		for (int seg = 0; seg < 2; seg++) {
+			double x0 = seg == 0 ? ax : bx;
+			double y0 = seg == 0 ? ay : by;
+			double dx = (seg == 0 ? bx : cx) - x0;
+			double dy = (seg == 0 ? by : cy) - y0;
+			double len = sqrt(dx * dx + dy * dy);
+			double nx = -dy / len, ny = dx / len;
+			double thick = unit * 0.6;
+			if (thick < 0.8) thick = 0.8;
+			int before = n;
+
+			for (int i = 0; i <= 12 && n < 128; i++) {
+				double t = (double)i / 12.0;
+				double baseX = x0 + dx * t;
+				double baseY = y0 + dy * t;
+				for (int k = -1; k <= 1 && n < 128; k++) {
+					xs[n] = (int)(baseX * unit + nx * thick * (double)k + 0.5);
+					ys[n] = (int)(baseY * unit + ny * thick * (double)k + 0.5);
+					n++;
+				}
+			}
+			if (seg == 0) half = n - before;
+		}
+
+		double bgX[] = {6.0, 18.0, 6.0, 18.0, 12.0, 12.0, 3.0, 21.0};
+		double bgY[] = {6.0, 6.0, 18.0, 18.0, 2.0, 22.0, 12.0, 12.0};
+		int nbg = (int)(sizeof(bgX) / sizeof(bgX[0]));
+		int bgPixX[8], bgPixY[8];
+		for (int k = 0; k < nbg; k++) {
+			bgPixX[k] = (int)(bgX[k] * unit + 0.5);
+			bgPixY[k] = (int)(bgY[k] * unit + 0.5);
+		}
+
+		for (int ri = 0; ri < nrects; ri++) {
+			int minX = (int)(rects[ri].rect.origin.x * dispScaleX + 0.5);
+			int minY = (int)(rects[ri].rect.origin.y * dispScaleY + 0.5);
+			int maxX = (int)((rects[ri].rect.origin.x + rects[ri].rect.size.width) * dispScaleX + 0.5);
+			int maxY = (int)((rects[ri].rect.origin.y + rects[ri].rect.size.height) * dispScaleY + 0.5);
+			if (minX < 0) minX = 0;
+			if (minY < 0) minY = 0;
+			if (maxX > (int)w) maxX = (int)w;
+			if (maxY > (int)h) maxY = (int)h;
+			if (maxX - minX < size || maxY - minY < size) continue;
+
+			int fromX = minX + (maxX - minX - size) / 2;
+			if (fromX < minX) fromX = minX;
+			for (int y = minY; y <= maxY - size; y += step) {
+				for (int x = fromX; x <= maxX - size; x += step) {
+					int bgSum = 0, bgCount = 0, bgDark = 0;
+					for (int k = 0; k < nbg; k++) {
+						int v = 0;
+						if (!gray_pixel(gray, w, h, row, x + bgPixX[k], y + bgPixY[k], &v)) continue;
+						bgSum += v;
+						bgCount++;
+						if (v < 128) bgDark++;
+					}
+					if (bgCount < 4) continue;
+					int bgAvg = bgSum / bgCount;
+					bool wantDark = bgDark <= bgCount / 2;
+
+					int m1 = 0, t1 = 0, m2 = 0, t2 = 0;
+					for (int k = 0; k < n; k++) {
+						int v = 0;
+						if (!gray_pixel(gray, w, h, row, x + xs[k], y + ys[k], &v)) continue;
+						bool match = wantDark ? (bgAvg - v >= 35) : (v - bgAvg >= 35);
+						if (k < half) {
+							t1++;
+							if (match) m1++;
+						} else {
+							t2++;
+							if (match) m2++;
+						}
+					}
+					if (t1 < half * 7 / 10 || t2 < (n - half) * 7 / 10) continue;
+					if (m1 * 100 / t1 < 70 || m2 * 100 / t2 < 70) continue;
+
+					double score = 100.0 * (double)(m1 + m2) / (double)(t1 + t2);
+					score += (double)(x - minX) / (double)(maxX - minX + 1);
+					if (score > bestScore) {
+						bestScore = score;
+						bestX = x + (int)(12.6 * unit + 0.5);
+						bestY = y + (int)(12.0 * unit + 0.5);
+					}
+				}
+			}
+		}
+	}
+
+	free(gray);
+	if (bestScore < 0.0 || bestX < 0 || bestY < 0) return 0;
+	*outX = (double)bestX / dispScaleX;
+	*outY = (double)bestY / dispScaleY;
+	return 1;
 }
 
 static bool point_in_visible_domain_window(double x, double y, const DomainRect *rects, int nrects) {
@@ -891,6 +1023,7 @@ func normalizeDomain(raw string) string {
 	if i := strings.IndexByte(d, ':'); i >= 0 {
 		d = d[:i]
 	}
+	d = strings.TrimPrefix(d, "www.")
 	return strings.Trim(d, ".")
 }
 
@@ -993,6 +1126,7 @@ func main() {
 	lastStatus := ""
 	for {
 		clickedThisPass := false
+		carouselClicked := false
 		screenMissing := false
 		for _, title := range titles.values {
 			method := pressTarget(title, domain)
@@ -1011,15 +1145,28 @@ func main() {
 			}
 		}
 
+		if !clickedThisPass && !screenMissing && domain == "facebook.com" {
+			if clickFacebookNext(domain) {
+				carouselClicked = true
+				lastStatus = ""
+				clicks++
+				fmt.Printf("clicked carousel next via chevron (#%d)\n", clicks)
+				if *count > 0 && clicks >= *count {
+					fmt.Printf("reached %d click(s), done.\n", clicks)
+					return
+				}
+			}
+		}
+
 		switch {
 		case clickedThisPass:
+		case carouselClicked:
 		case screenMissing:
 			if lastStatus != "screen-recording-missing" {
 				fmt.Println("standing by: targets not found and screen capture is unavailable (grant Screen Recording).")
 				lastStatus = "screen-recording-missing"
 			}
 		default:
-			swipeLeft()
 			if lastStatus != "waiting" {
 				if domain != "" {
 					fmt.Printf("standing by, waiting for %s on %s to appear...\n", targets, domain)
@@ -1079,8 +1226,18 @@ func clickAt(x, y float64) bool {
 	return C.click_at_point(C.double(x), C.double(y)) != 0
 }
 
-func swipeLeft() bool {
-	return C.swipe_left() != 0
+func clickFacebookNext(domain string) bool {
+	cDomain := C.CString(domain)
+	defer C.free(unsafe.Pointer(cDomain))
+	var x, y C.double
+	if C.find_facebook_next_arrow(cDomain, &x, &y) == 0 {
+		return false
+	}
+	if !clickAt(float64(x), float64(y)) {
+		fmt.Fprintln(os.Stderr, "failed to create mouse click events.")
+		return false
+	}
+	return true
 }
 
 func axDebug(title, domain string) {
