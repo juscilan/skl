@@ -7,7 +7,7 @@ It never needs you to position the cursor. `send-click` locates the button in tw
 1. **Accessibility (primary)** — walks the macOS Accessibility tree of every on-screen app, finds the element whose title/label matches, and presses it directly. This is precise and does not move your mouse.
 2. **OCR (fallback)** — if Accessibility cannot find it, captures the screen and uses Apple's Vision framework to read the text, then clicks the matching spot with a synthetic mouse event.
 
-Built for automating repetitive dialogs (e.g. a `Confirmar` button that keeps showing up), but works with any visible, text-labelled button.
+Built for automating repetitive dialogs (e.g. the `Confirmar` and `Adicionar` buttons that keep showing up), but works with any visible, text-labelled button. Several target labels can be watched at once; each one is found and clicked with the same Accessibility-then-OCR scheme.
 
 
 
@@ -79,11 +79,15 @@ After enabling them the first time, **quit and reopen the terminal** so the perm
 ## Usage
 
 ```sh
-# Click every "Confirmar" button that appears, every 500ms, forever
+# Click every "Confirmar" and "Adicionar" button that appears,
+# every 500ms, forever (the two labels are the defaults)
 ./send-click
 
-# Match a different label, click once, then exit
+# Watch a different single label, click once, then exit
 ./send-click -title "Confirmar pedido" -count 1
+
+# Watch several labels: repeat -title once per label
+./send-click -title "Adicionar" -title "Confirmar"
 
 # Wait 5s before starting, then click once per second
 ./send-click -title "OK" -delay 5 -interval 1s
@@ -91,13 +95,13 @@ After enabling them the first time, **quit and reopen the terminal** so the perm
 
 Stop at any time with `Ctrl+C`.
 
-When the button is **not** on screen, `send-click` stays on hold and keeps watching silently, waiting for the next matching button to appear. It prints `standing by, waiting for a "..." button to appear...` once, then clicks automatically as soon as a button shows up.
+When none of the target buttons is on screen, `send-click` stays on hold and keeps watching silently, waiting for the next matching button to appear. It prints `standing by, waiting for "..." to appear...` once, then clicks automatically as soon as a button shows up.
 
 ### Flags
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `-title` | string | `Confirmar` | Text/title of the button to click. Matched case-insensitively (exact match first, then substring). |
+| `-title` | string (repeatable) | `Confirmar`, `Adicionar` | Text/title of a button to click. Repeat the flag to watch several labels. Using it once replaces the defaults. Matched case-insensitively (exact match first, then substring); OCR also accepts a label elided with `...` by the page's CSS. |
 | `-domain` | string | `facebook.com` | Only click inside browser windows whose active page matches this domain (empty `""` matches any window). |
 | `-count` | int | `0` | Stop after N clicks. `0` runs forever (staying on hold between clicks). |
 | `-delay` | int | `1` | Seconds to wait before starting. |
@@ -106,11 +110,13 @@ When the button is **not** on screen, `send-click` stays on hold and keeps watch
 
 ## Debugging
 
-If the tool stays on hold (`standing by, waiting for a "..." button to appear...`), the label it sees on screen does not match `-title`. Run debug mode with the button visible:
+If the tool stays on hold (`standing by, waiting for "..." to appear...`), the label it sees on screen does not match any `-title`. Run debug mode with the button visible:
 
 ```sh
-./send-click -debug -title Confirmar
+./send-click -debug
 ```
+
+Debug mode reports Accessibility matches for every target label and then dumps all OCR text on screen.
 
 The output shows:
 

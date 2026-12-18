@@ -689,6 +689,21 @@ static bool point_in_visible_domain_window(double x, double y, const DomainRect 
 	return visibleMatch;
 }
 
+// Meta CSS-elides long button labels ("Adicionar aos amigos" renders as
+// "Adicionar aos ami..."), so OCR can see a truncated form of the full text.
+// Accept a normal substring match, or a prefix match when either side ends in
+// an ellipsis. Short strings are excluded so unrelated text is not matched.
+static bool ocr_text_matches(NSString *observed, NSString *needle) {
+	if ([observed rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) return true;
+
+	NSCharacterSet *trim = [NSCharacterSet characterSetWithCharactersInString:@" \t\n\r.…"];
+	NSString *a = [observed stringByTrimmingCharactersInSet:trim];
+	NSString *b = [needle stringByTrimmingCharactersInSet:trim];
+	if ([a length] < 8 || [b length] < 8) return false;
+	NSUInteger n = [a length] < [b length] ? [a length] : [b length];
+	return [[a substringToIndex:n] caseInsensitiveCompare:[b substringToIndex:n]] == NSOrderedSame;
+}
+
 // Returns: 1 found (x,y set), 0 not found, -1 failed, -2 no screen image.
 // When dump is non-zero, prints every recognized string and screen point instead
 // of searching, and returns 1 if the screen could be read.
@@ -753,7 +768,7 @@ static int ocr_scan(const char *text, double *outX, double *outY, int dump, cons
 					printf("OCR (%.0f,%.0f)%s \"%s\"\n", px, py, tag, [[top string] UTF8String]);
 				} else if (needle) {
 					NSString *s = [top string];
-					if ([s rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
+					if (ocr_text_matches(s, needle)) {
 						// Reject hits where the word is buried inside a long line (shell prompt,
 						// command line, log output, status text). Real button labels are short.
 						NSUInteger tl = [s length], nl = [needle length];
@@ -839,10 +854,43 @@ func normalizeDomain(raw string) string {
 	return strings.Trim(d, ".")
 }
 
+type titlesFlag struct {
+	values   []string
+	provided bool
+}
+
+func (f *titlesFlag) String() string {
+	if f == nil {
+		return ""
+	}
+	return strings.Join(f.values, ", ")
+}
+
+func (f *titlesFlag) Set(value string) error {
+	if !f.provided {
+		f.values = nil
+		f.provided = true
+	}
+	f.values = append(f.values, value)
+	return nil
+}
+
+func quoteTitles(titles []string) string {
+	quoted := make([]string, len(titles))
+	for i, t := range titles {
+		quoted[i] = fmt.Sprintf("%q", t)
+	}
+	if len(quoted) < 2 {
+		return strings.Join(quoted, "")
+	}
+	return strings.Join(quoted[:len(quoted)-1], ", ") + " or " + quoted[len(quoted)-1]
+}
+
 func main() {
 	delay := flag.Int("delay", 1, "seconds to wait before starting")
 	interval := flag.Duration("interval", 500*time.Millisecond, "delay between clicks")
-	title := flag.String("title", "Confirmar", "text/title of the button to click")
+	titles := &titlesFlag{values: []string{"Confirmar", "Adicionar"}}
+	flag.Var(titles, "title", "text/title of a button to click (repeatable; defaults: Confirmar, Adicionar)")
 	domainFlag := flag.String("domain", "facebook.com", "only click inside browser windows on this domain (empty = any)")
 	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
 	debug := flag.Bool("debug", false, "print AX matches and all OCR text, then exit (no clicking)")
@@ -864,12 +912,14 @@ func main() {
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 
 	if *debug {
-		if domain != "" {
-			fmt.Printf("=== accessibility matches for %q (domain: %q) ===\n", *title, domain)
-		} else {
-			fmt.Printf("=== accessibility matches for %q ===\n", *title)
+		for _, title := range titles.values {
+			if domain != "" {
+				fmt.Printf("=== accessibility matches for %q (domain: %q) ===\n", title, domain)
+			} else {
+				fmt.Printf("=== accessibility matches for %q ===\n", title)
+			}
+			axDebug(title, domain)
 		}
-		axDebug(*title, domain)
 		fmt.Println("=== OCR text on main display ===")
 		if r := ocrDebug(domain); r == -2 {
 			fmt.Println("screen capture unavailable (grant Screen Recording).")
@@ -883,10 +933,11 @@ func main() {
 		defer allowDisplaySleep()
 	}
 
+	targets := quoteTitles(titles.values)
 	if domain != "" {
-		fmt.Printf("Looking for the target button every %s (domain: %s). Press Ctrl+C to stop.\n", *interval, domain)
+		fmt.Printf("Looking for %s every %s (domain: %s). Press Ctrl+C to stop.\n", targets, *interval, domain)
 	} else {
-		fmt.Printf("Looking for the target button every %s. Press Ctrl+C to stop.\n", *interval)
+		fmt.Printf("Looking for %s every %s. Press Ctrl+C to stop.\n", targets, *interval)
 	}
 
 	if *delay > 0 {
@@ -899,44 +950,43 @@ func main() {
 	}
 
 	clicks := 0
-	waiting := false
+	lastStatus := ""
 	for {
-		method := ""
-		if axPress(*title, domain) == 1 {
-			method = "accessibility"
-		} else {
-			x, y, r := ocrFind(*title, domain)
-			if r == 1 {
-				if clickAt(x, y) {
-					method = "ocr"
-				} else {
-					fmt.Fprintln(os.Stderr, "failed to create mouse click events.")
+		clickedThisPass := false
+		screenMissing := false
+		for _, title := range titles.values {
+			method := pressTarget(title, domain)
+			switch method {
+			case "accessibility", "ocr":
+				clickedThisPass = true
+				lastStatus = ""
+				clicks++
+				fmt.Printf("clicked %q via %s (#%d)\n", title, method, clicks)
+				if *count > 0 && clicks >= *count {
+					fmt.Printf("reached %d click(s), done.\n", clicks)
+					return
 				}
-			} else if r == -2 {
-				method = "screen-recording-missing"
+			case "screen-recording-missing":
+				screenMissing = true
 			}
 		}
 
-		if method == "accessibility" || method == "ocr" {
-			waiting = false
-			clicks++
-			fmt.Printf("clicked target button via %s (#%d)\n", method, clicks)
-			if *count > 0 && clicks >= *count {
-				fmt.Printf("reached %d click(s), done.\n", clicks)
-				return
+		switch {
+		case clickedThisPass:
+		case screenMissing:
+			if lastStatus != "screen-recording-missing" {
+				fmt.Println("standing by: targets not found and screen capture is unavailable (grant Screen Recording).")
+				lastStatus = "screen-recording-missing"
 			}
-		} else if method == "screen-recording-missing" {
-			if !waiting {
-				fmt.Println("standing by: target not found and screen capture is unavailable (grant Screen Recording).")
-				waiting = true
+		default:
+			if lastStatus != "waiting" {
+				if domain != "" {
+					fmt.Printf("standing by, waiting for %s on %s to appear...\n", targets, domain)
+				} else {
+					fmt.Printf("standing by, waiting for %s to appear...\n", targets)
+				}
+				lastStatus = "waiting"
 			}
-		} else if !waiting {
-			if domain != "" {
-				fmt.Printf("standing by, waiting for a %q button on %s to appear...\n", *title, domain)
-			} else {
-				fmt.Printf("standing by, waiting for a %q button to appear...\n", *title)
-			}
-			waiting = true
 		}
 
 		select {
@@ -946,6 +996,24 @@ func main() {
 		case <-time.After(*interval):
 		}
 	}
+}
+
+func pressTarget(title, domain string) string {
+	if axPress(title, domain) == 1 {
+		return "accessibility"
+	}
+	x, y, r := ocrFind(title, domain)
+	if r == 1 {
+		if clickAt(x, y) {
+			return "ocr"
+		}
+		fmt.Fprintln(os.Stderr, "failed to create mouse click events.")
+		return ""
+	}
+	if r == -2 {
+		return "screen-recording-missing"
+	}
+	return ""
 }
 
 func axPress(title, domain string) int {

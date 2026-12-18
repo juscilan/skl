@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestNormalizeDomain(t *testing.T) {
 	cases := []struct {
@@ -17,6 +20,39 @@ func TestNormalizeDomain(t *testing.T) {
 	for _, tc := range cases {
 		if got := normalizeDomain(tc.in); got != tc.want {
 			t.Errorf("normalizeDomain(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestTitlesFlag(t *testing.T) {
+	f := &titlesFlag{values: []string{"Confirmar", "Adicionar aos amigos"}}
+	if got, want := f.String(), "Confirmar, Adicionar aos amigos"; got != want {
+		t.Errorf("String() = %q, want %q", got, want)
+	}
+
+	for _, title := range []string{"OK", "Cancel"} {
+		if err := f.Set(title); err != nil {
+			t.Fatalf("Set(%q) returned %v", title, err)
+		}
+	}
+	if got, want := f.values, []string{"OK", "Cancel"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("values = %v, want %v", got, want)
+	}
+}
+
+func TestQuoteTitles(t *testing.T) {
+	cases := []struct {
+		in   []string
+		want string
+	}{
+		{[]string{"Confirmar"}, `"Confirmar"`},
+		{[]string{"Confirmar", "Adicionar aos amigos"}, `"Confirmar" or "Adicionar aos amigos"`},
+		{[]string{"A", "B", "C"}, `"A", "B" or "C"`},
+		{nil, ""},
+	}
+	for _, tc := range cases {
+		if got := quoteTitles(tc.in); got != tc.want {
+			t.Errorf("quoteTitles(%v) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
