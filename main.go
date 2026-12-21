@@ -13,7 +13,6 @@ package main
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <math.h>
 #include <sys/sysctl.h>
 
 // ------------------------------------------------------------------ helpers
@@ -457,6 +456,60 @@ static int ax_press_button(const char *title, const char *domain) {
 	return result;
 }
 
+// Presses an X/close button inside a dialog, sheet or the matching web page.
+// Window chrome (tabs, native close buttons) is deliberately not searched.
+static int ax_press_close_button(const char *title, const char *domain) {
+	CFStringRef needle = CFStringCreateWithCString(NULL, title, kCFStringEncodingUTF8);
+	if (!needle) return 0;
+
+	bool hasDomain = (domain != NULL && domain[0] != '\0');
+	pid_t pids[256];
+	int n = window_pids(pids, 256);
+	int result = 0;
+
+	for (int i = 0; i < n && result == 0; i++) {
+		AXUIElementRef app = AXUIElementCreateApplication(pids[i]);
+		if (!app) continue;
+
+		AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+		AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+
+		CFTypeRef winsRef = NULL;
+		if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) != kAXErrorSuccess || !winsRef) {
+			CFRelease(app);
+			continue;
+		}
+		if (CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+			CFArrayRef wins = (CFArrayRef)winsRef;
+			CFIndex nw = CFArrayGetCount(wins);
+			for (CFIndex w = 0; w < nw && result == 0; w++) {
+				AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(wins, w);
+				AXUIElementRef webareas[16];
+				int nwa = 0;
+				if (hasDomain && !ax_window_matches_domain(win, domain, webareas, &nwa, 16)) continue;
+
+				int budget = 40000;
+				AXUIElementRef found = NULL;
+				for (int k = 0; k < nwa && !found; k++) {
+					found = ax_find(webareas[k], needle, 0, &budget, 1);
+				}
+				if (!found) found = ax_find_dialog_match(win, needle, 0, &budget, 1);
+				for (int k = 0; k < nwa; k++) CFRelease(webareas[k]);
+
+				if (found) {
+					if (AXUIElementPerformAction(found, kAXPressAction) == kAXErrorSuccess) result = 1;
+					CFRelease(found);
+				}
+			}
+		}
+		CFRelease(winsRef);
+		CFRelease(app);
+	}
+
+	CFRelease(needle);
+	return result;
+}
+
 static void ax_dump(const char *title, const char *domain) {
 	CFStringRef needle = CFStringCreateWithCString(NULL, title, kCFStringEncodingUTF8);
 	if (!needle) return;
@@ -639,177 +692,6 @@ static int collect_domain_rects(const char *domain, DomainRect *out, int max_out
 	return count;
 }
 
-static bool gray_pixel(const unsigned char *gray, size_t w, size_t h, size_t row,
-                       int x, int y, int *out) {
-	if (x < 0 || y < 0 || (size_t)x >= w || (size_t)y >= h) return false;
-	*out = gray[(size_t)y * row + (size_t)x];
-	return true;
-}
-
-static int find_facebook_next_arrow(const char *domain, double *outX, double *outY) {
-	if (!domain || strcmp(domain, "facebook.com") != 0) return 0;
-
-	DomainRect rects[64];
-	int nrects = collect_domain_rects(domain, rects, 64);
-	if (nrects <= 0) return 0;
-
-	CGRect displayRect = CGDisplayBounds(CGMainDisplayID());
-	if (displayRect.size.width <= 0 || displayRect.size.height <= 0) return 0;
-
-	char path[256];
-	snprintf(path, sizeof(path), "/tmp/sendclick-arrow-%d.png", (int)getpid());
-	char cmd[512];
-	snprintf(cmd, sizeof(cmd), "screencapture -x -m -o '%s' 2>/dev/null", path);
-	if (system(cmd) != 0) {
-		unlink(path);
-		return 0;
-	}
-
-	CFURLRef url = CFURLCreateFromFileSystemRepresentation(
-		NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
-	CGImageSourceRef src = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
-	CGImageRef image = src ? CGImageSourceCreateImageAtIndex(src, 0, NULL) : NULL;
-	if (url) CFRelease(url);
-	if (!image) {
-		if (src) CFRelease(src);
-		unlink(path);
-		return 0;
-	}
-	if (src) CFRelease(src);
-	unlink(path);
-
-	size_t w = CGImageGetWidth(image);
-	size_t h = CGImageGetHeight(image);
-	if (w == 0 || h == 0) {
-		CGImageRelease(image);
-		return 0;
-	}
-
-	size_t row = w;
-	unsigned char *gray = (unsigned char *)malloc(row * h);
-	CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceGray();
-	CGContextRef ctx = NULL;
-	if (gray && colorSpace) {
-		ctx = CGBitmapContextCreate(gray, w, h, 8, row, colorSpace, (CGBitmapInfo)kCGImageAlphaNone);
-	}
-	CGColorSpaceRelease(colorSpace);
-	if (!ctx) {
-		free(gray);
-		CGImageRelease(image);
-		return 0;
-	}
-	CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), image);
-	CGContextRelease(ctx);
-	CGImageRelease(image);
-
-	double dispScaleX = (double)w / displayRect.size.width;
-	double dispScaleY = (double)h / displayRect.size.height;
-	int sizes[] = {16, 20, 24, 28, 32, 40, 48};
-	int step = 4;
-	double bestScore = -1.0;
-	int bestX = -1, bestY = -1;
-
-	for (int si = 0; si < (int)(sizeof(sizes) / sizeof(sizes[0])); si++) {
-		int size = sizes[si];
-		double unit = (double)size / 24.0;
-		int xs[128], ys[128], n = 0, half = 0;
-		double ax = 9.209, ay = 5.207, bx = 16.0, by = 12.0, cx = 9.209, cy = 18.793;
-
-		for (int seg = 0; seg < 2; seg++) {
-			double x0 = seg == 0 ? ax : bx;
-			double y0 = seg == 0 ? ay : by;
-			double dx = (seg == 0 ? bx : cx) - x0;
-			double dy = (seg == 0 ? by : cy) - y0;
-			double len = sqrt(dx * dx + dy * dy);
-			double nx = -dy / len, ny = dx / len;
-			double thick = unit * 0.6;
-			if (thick < 0.8) thick = 0.8;
-			int before = n;
-
-			for (int i = 0; i <= 12 && n < 128; i++) {
-				double t = (double)i / 12.0;
-				double baseX = x0 + dx * t;
-				double baseY = y0 + dy * t;
-				for (int k = -1; k <= 1 && n < 128; k++) {
-					xs[n] = (int)(baseX * unit + nx * thick * (double)k + 0.5);
-					ys[n] = (int)(baseY * unit + ny * thick * (double)k + 0.5);
-					n++;
-				}
-			}
-			if (seg == 0) half = n - before;
-		}
-
-		double bgX[] = {6.0, 18.0, 6.0, 18.0, 12.0, 12.0, 3.0, 21.0};
-		double bgY[] = {6.0, 6.0, 18.0, 18.0, 2.0, 22.0, 12.0, 12.0};
-		int nbg = (int)(sizeof(bgX) / sizeof(bgX[0]));
-		int bgPixX[8], bgPixY[8];
-		for (int k = 0; k < nbg; k++) {
-			bgPixX[k] = (int)(bgX[k] * unit + 0.5);
-			bgPixY[k] = (int)(bgY[k] * unit + 0.5);
-		}
-
-		for (int ri = 0; ri < nrects; ri++) {
-			int minX = (int)(rects[ri].rect.origin.x * dispScaleX + 0.5);
-			int minY = (int)(rects[ri].rect.origin.y * dispScaleY + 0.5);
-			int maxX = (int)((rects[ri].rect.origin.x + rects[ri].rect.size.width) * dispScaleX + 0.5);
-			int maxY = (int)((rects[ri].rect.origin.y + rects[ri].rect.size.height) * dispScaleY + 0.5);
-			if (minX < 0) minX = 0;
-			if (minY < 0) minY = 0;
-			if (maxX > (int)w) maxX = (int)w;
-			if (maxY > (int)h) maxY = (int)h;
-			if (maxX - minX < size || maxY - minY < size) continue;
-
-			int fromX = minX + (maxX - minX - size) / 2;
-			if (fromX < minX) fromX = minX;
-			for (int y = minY; y <= maxY - size; y += step) {
-				for (int x = fromX; x <= maxX - size; x += step) {
-					int bgSum = 0, bgCount = 0, bgDark = 0;
-					for (int k = 0; k < nbg; k++) {
-						int v = 0;
-						if (!gray_pixel(gray, w, h, row, x + bgPixX[k], y + bgPixY[k], &v)) continue;
-						bgSum += v;
-						bgCount++;
-						if (v < 128) bgDark++;
-					}
-					if (bgCount < 4) continue;
-					int bgAvg = bgSum / bgCount;
-					bool wantDark = bgDark <= bgCount / 2;
-
-					int m1 = 0, t1 = 0, m2 = 0, t2 = 0;
-					for (int k = 0; k < n; k++) {
-						int v = 0;
-						if (!gray_pixel(gray, w, h, row, x + xs[k], y + ys[k], &v)) continue;
-						bool match = wantDark ? (bgAvg - v >= 35) : (v - bgAvg >= 35);
-						if (k < half) {
-							t1++;
-							if (match) m1++;
-						} else {
-							t2++;
-							if (match) m2++;
-						}
-					}
-					if (t1 < half * 7 / 10 || t2 < (n - half) * 7 / 10) continue;
-					if (m1 * 100 / t1 < 70 || m2 * 100 / t2 < 70) continue;
-
-					double score = 100.0 * (double)(m1 + m2) / (double)(t1 + t2);
-					score += (double)(x - minX) / (double)(maxX - minX + 1);
-					if (score > bestScore) {
-						bestScore = score;
-						bestX = x + (int)(12.6 * unit + 0.5);
-						bestY = y + (int)(12.0 * unit + 0.5);
-					}
-				}
-			}
-		}
-	}
-
-	free(gray);
-	if (bestScore < 0.0 || bestX < 0 || bestY < 0) return 0;
-	*outX = (double)bestX / dispScaleX;
-	*outY = (double)bestY / dispScaleY;
-	return 1;
-}
-
 static bool point_in_visible_domain_window(double x, double y, const DomainRect *rects, int nrects) {
 	if (nrects <= 0) return false;
 	CGPoint pt = CGPointMake(x, y);
@@ -861,14 +743,65 @@ static bool point_in_visible_domain_window(double x, double y, const DomainRect 
 	return visibleMatch;
 }
 
+// Slowly scrolls down inside a visible window on the target domain. Each wheel
+// event is small and spaced out so the feed has time to load while we look for
+// action buttons. The cursor is restored afterwards.
+static int scroll_slowly(const char *domain) {
+	DomainRect rects[64];
+	int nrects = 0;
+	CGRect target;
+
+	if (domain && domain[0] != '\0') {
+		nrects = collect_domain_rects(domain, rects, 64);
+		if (nrects <= 0) return 0;
+		target = rects[0].rect;
+	} else {
+		target = CGDisplayBounds(CGMainDisplayID());
+	}
+	if (target.size.width <= 1.0 || target.size.height <= 1.0) return 0;
+
+	CGEventRef ev = CGEventCreate(NULL);
+	if (!ev) return 0;
+	CGPoint saved = CGEventGetLocation(ev);
+	CFRelease(ev);
+
+	CGPoint p = CGPointMake(target.origin.x + target.size.width * 0.5,
+	                        target.origin.y + target.size.height * 0.5);
+	if (nrects > 0 && !point_in_visible_domain_window(p.x, p.y, rects, nrects)) return 0;
+
+	CGWarpMouseCursorPosition(p);
+	usleep(20000);
+
+	for (int i = 0; i < 12; i++) {
+		CGEventRef wheel = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, -3);
+		if (!wheel) {
+			CGWarpMouseCursorPosition(saved);
+			return 0;
+		}
+		CGEventSetLocation(wheel, p);
+		CGEventPost(kCGHIDEventTap, wheel);
+		CFRelease(wheel);
+		usleep(40000);
+	}
+
+	usleep(100000);
+	CGWarpMouseCursorPosition(saved);
+	return 1;
+}
+
 // Sites CSS-elide button labels ("Adicionar aos amigos" renders as
 // "Adicionar aos ami..."), so OCR can see a truncated form of the full text.
 // Accept a normal substring match, or a prefix match when either side ends in
 // an ellipsis. Short strings are excluded so unrelated text is not matched.
-static bool ocr_text_matches(NSString *observed, NSString *needle) {
+static bool ocr_text_matches(NSString *observed, NSString *needle, int exact) {
+	NSCharacterSet *trim = [NSCharacterSet characterSetWithCharactersInString:@" \t\n\r.…"];
+	if (exact) {
+		NSString *a = [observed stringByTrimmingCharactersInSet:trim];
+		NSString *b = [needle stringByTrimmingCharactersInSet:trim];
+		return [a caseInsensitiveCompare:b] == NSOrderedSame;
+	}
 	if ([observed rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) return true;
 
-	NSCharacterSet *trim = [NSCharacterSet characterSetWithCharactersInString:@" \t\n\r.…"];
 	NSString *a = [observed stringByTrimmingCharactersInSet:trim];
 	NSString *b = [needle stringByTrimmingCharactersInSet:trim];
 	if ([a length] < 8 || [b length] < 8) return false;
@@ -878,8 +811,9 @@ static bool ocr_text_matches(NSString *observed, NSString *needle) {
 
 // Returns: 1 found (x,y set), 0 not found, -1 failed, -2 no screen image.
 // When dump is non-zero, prints every recognized string and screen point instead
-// of searching, and returns 1 if the screen could be read.
-static int ocr_scan(const char *text, double *outX, double *outY, int dump, const char *domain) {
+// of searching, and returns 1 if the screen could be read. With exact set, only
+// a whole recognized string equal to the needle matches (used for "X" buttons).
+static int ocr_scan(const char *text, double *outX, double *outY, int dump, const char *domain, int exact) {
 	@autoreleasepool {
 		bool hasDomain = (domain != NULL && domain[0] != '\0');
 		DomainRect domainRects[64];
@@ -940,7 +874,7 @@ static int ocr_scan(const char *text, double *outX, double *outY, int dump, cons
 					printf("OCR (%.0f,%.0f)%s \"%s\"\n", px, py, tag, [[top string] UTF8String]);
 				} else if (needle) {
 					NSString *s = [top string];
-					if (ocr_text_matches(s, needle)) {
+					if (ocr_text_matches(s, needle, exact)) {
 						// Reject hits where the word is buried inside a long line (shell prompt,
 						// command line, log output, status text). Real button labels are short.
 						NSUInteger tl = [s length], nl = [needle length];
@@ -968,7 +902,11 @@ static int ocr_scan(const char *text, double *outX, double *outY, int dump, cons
 }
 
 static int ocr_find(const char *text, double *outX, double *outY, const char *domain) {
-	return ocr_scan(text, outX, outY, 0, domain);
+	return ocr_scan(text, outX, outY, 0, domain, 0);
+}
+
+static int ocr_find_exact(const char *text, double *outX, double *outY, const char *domain) {
+	return ocr_scan(text, outX, outY, 0, domain, 1);
 }
 
 // ------------------------------------------------------------------ power
@@ -1064,6 +1002,9 @@ func main() {
 	interval := flag.Duration("interval", 500*time.Millisecond, "delay between clicks")
 	titles := &titlesFlag{values: []string{"Confirmar", "Adicionar aos"}}
 	flag.Var(titles, "title", "text/title of a button to click (repeatable; defaults: Confirmar, Adicionar aos)")
+	closeEnabled := flag.Bool("close", true, "close message boxes by clicking their X button")
+	closeTitles := &titlesFlag{values: []string{"X", "Fechar", "Close"}}
+	flag.Var(closeTitles, "close-title", "text of the close/X button (repeatable; defaults: X, Fechar, Close)")
 	domainFlag := flag.String("domain", "facebook.com", "only click inside browser windows on this domain (empty = any)")
 	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
 	debug := flag.Bool("debug", false, "print AX matches and all OCR text, then exit (no clicking)")
@@ -1126,7 +1067,8 @@ func main() {
 	lastStatus := ""
 	for {
 		clickedThisPass := false
-		carouselClicked := false
+		closedThisPass := false
+		scrolledThisPass := false
 		screenMissing := false
 		for _, title := range titles.values {
 			method := pressTarget(title, domain)
@@ -1145,26 +1087,40 @@ func main() {
 			}
 		}
 
-		if !clickedThisPass && !screenMissing && domain == "facebook.com" {
-			if clickFacebookNext(domain) {
-				carouselClicked = true
+		if shouldPressClose(clickedThisPass, screenMissing, *closeEnabled) {
+			method, title := pressClose(domain, closeTitles.values)
+			switch method {
+			case "accessibility", "ocr":
+				closedThisPass = true
 				lastStatus = ""
 				clicks++
-				fmt.Printf("clicked carousel next via chevron (#%d)\n", clicks)
+				fmt.Printf("closed message box via %q using %s (#%d)\n", title, method, clicks)
 				if *count > 0 && clicks >= *count {
 					fmt.Printf("reached %d click(s), done.\n", clicks)
 					return
 				}
+			case "screen-recording-missing":
+				screenMissing = true
 			}
+		}
+
+		if shouldScroll(clickedThisPass, closedThisPass) && scrollPage(domain) {
+			scrolledThisPass = true
+			lastStatus = ""
 		}
 
 		switch {
 		case clickedThisPass:
-		case carouselClicked:
+		case closedThisPass:
 		case screenMissing:
 			if lastStatus != "screen-recording-missing" {
-				fmt.Println("standing by: targets not found and screen capture is unavailable (grant Screen Recording).")
+				fmt.Println("targets not found and screen capture is unavailable (grant Screen Recording); scrolling anyway.")
 				lastStatus = "screen-recording-missing"
+			}
+		case scrolledThisPass:
+			if lastStatus != "scrolling" {
+				fmt.Println("scrolling slowly, looking for action buttons...")
+				lastStatus = "scrolling"
 			}
 		default:
 			if lastStatus != "waiting" {
@@ -1226,18 +1182,62 @@ func clickAt(x, y float64) bool {
 	return C.click_at_point(C.double(x), C.double(y)) != 0
 }
 
-func clickFacebookNext(domain string) bool {
+func shouldPressClose(clicked, screenMissing, closeEnabled bool) bool {
+	return closeEnabled && !clicked && !screenMissing
+}
+
+func shouldScroll(clicked, closed bool) bool {
+	return !clicked && !closed
+}
+
+func scrollPage(domain string) bool {
+	cDomain := C.CString(domain)
+	defer C.free(unsafe.Pointer(cDomain))
+	return C.scroll_slowly(cDomain) != 0
+}
+
+// AX tries every configured close label (cheap); the OCR fallback uses the
+// first one only, since a screen capture is needed for each attempt.
+func pressClose(domain string, titles []string) (string, string) {
+	for _, title := range titles {
+		if axPressClose(title, domain) == 1 {
+			return "accessibility", title
+		}
+	}
+	if len(titles) == 0 {
+		return "", ""
+	}
+	title := titles[0]
+	x, y, r := ocrFindExact(title, domain)
+	if r == 1 {
+		if clickAt(x, y) {
+			return "ocr", title
+		}
+		fmt.Fprintln(os.Stderr, "failed to create mouse click events.")
+		return "", ""
+	}
+	if r == -2 {
+		return "screen-recording-missing", ""
+	}
+	return "", ""
+}
+
+func axPressClose(title, domain string) int {
+	cTitle := C.CString(title)
+	defer C.free(unsafe.Pointer(cTitle))
+	cDomain := C.CString(domain)
+	defer C.free(unsafe.Pointer(cDomain))
+	return int(C.ax_press_close_button(cTitle, cDomain))
+}
+
+func ocrFindExact(text, domain string) (float64, float64, int) {
+	cText := C.CString(text)
+	defer C.free(unsafe.Pointer(cText))
 	cDomain := C.CString(domain)
 	defer C.free(unsafe.Pointer(cDomain))
 	var x, y C.double
-	if C.find_facebook_next_arrow(cDomain, &x, &y) == 0 {
-		return false
-	}
-	if !clickAt(float64(x), float64(y)) {
-		fmt.Fprintln(os.Stderr, "failed to create mouse click events.")
-		return false
-	}
-	return true
+	r := int(C.ocr_find_exact(cText, &x, &y, cDomain))
+	return float64(x), float64(y), r
 }
 
 func axDebug(title, domain string) {
@@ -1252,7 +1252,7 @@ func ocrDebug(domain string) int {
 	cDomain := C.CString(domain)
 	defer C.free(unsafe.Pointer(cDomain))
 	var x, y C.double
-	return int(C.ocr_scan(nil, &x, &y, 1, cDomain))
+	return int(C.ocr_scan(nil, &x, &y, 1, cDomain, 0))
 }
 
 func urlMatchesDomain(rawURL, domain string) bool {

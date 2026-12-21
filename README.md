@@ -7,7 +7,7 @@ It never needs you to position the cursor. `send-click` locates the button in tw
 1. **Accessibility (primary)** — walks the macOS Accessibility tree of every on-screen app, finds the element whose title/label matches, and presses it directly. This is precise and does not move your mouse.
 2. **OCR (fallback)** — if Accessibility cannot find it, captures the screen and uses Apple's Vision framework to read the text, then clicks the matching spot with a synthetic mouse event.
 
-Built for automating repetitive dialogs (e.g. the `Confirmar` and `Adicionar aos` buttons that keep showing up), but works with any visible, text-labelled button. Several target labels can be watched at once; each one is found and clicked with the same Accessibility-then-OCR scheme.
+Built for automating repetitive dialogs (e.g. the `Confirmar` and `Adicionar aos` buttons that keep showing up), but works with any visible, text-labelled button. Several target labels can be watched at once; each one is found and clicked with the same Accessibility-then-OCR scheme. When no target is visible it closes message boxes by clicking their X button, then slowly scrolls the page and keeps looking — forever, until you stop it.
 
 
 
@@ -89,28 +89,36 @@ After enabling them the first time, **quit and reopen the terminal** so the perm
 # Watch several labels: repeat -title once per label
 ./send-click -title "Adicionar aos" -title "Confirmar"
 
+# Use a different label for the message box X button
+./send-click -close-title "×"
+
+# Disable closing message boxes and only scroll/click targets
+./send-click -close=false
+
 # Wait 5s before starting, then click once per second
 ./send-click -title "OK" -delay 5 -interval 1s
 ```
 
 Stop at any time with `Ctrl+C`.
 
-When none of the target buttons is on screen, `send-click` stays on hold and keeps watching silently, waiting for the next matching button to appear. On `facebook.com`, it also clicks the carousel next chevron instead of dragging. It prints `standing by, waiting for "..." to appear...` once, then clicks automatically as soon as a button shows up.
+When none of the target buttons is on screen, `send-click` first looks for a message box X button (`X`, `Fechar` or `Close`) inside the page/dialog and clicks it if present. Otherwise it scrolls the matching browser window down slowly, a little at a time, then checks again — the cycle repeats forever. It prints `scrolling slowly, looking for action buttons...` once, then clicks automatically as soon as a button shows up (and scrolls again afterwards).
 
 ### Flags
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `-title` | string (repeatable) | `Confirmar`, `Adicionar aos` | Text/title of a button to click. Repeat the flag to watch several labels. Using it once replaces the defaults. Matched case-insensitively (exact match first, then substring); OCR also accepts a label elided with `...` by the page's CSS. |
+| `-close` | bool | `true` | Close message boxes by clicking their X button when no target button is visible. |
+| `-close-title` | string (repeatable) | `X`, `Fechar`, `Close` | Text of the close/X button. Accessibility tries every label; the OCR fallback uses the first one. Using the flag once replaces the defaults. |
 | `-domain` | string | `facebook.com` | Only click inside browser windows whose active page matches this domain (empty `""` matches any window). |
-| `-count` | int | `0` | Stop after N clicks. `0` runs forever (staying on hold between clicks). |
+| `-count` | int | `0` | Stop after N clicks (target buttons or message-box X buttons). `0` runs forever (scrolling between clicks). |
 | `-delay` | int | `1` | Seconds to wait before starting. |
 | `-interval` | duration | `500ms` | How often to check for the button (e.g. `250ms`, `500ms`, `1s`). |
 | `-debug` | bool | `false` | Print Accessibility matches and every OCR string on screen (with coordinates), then exit **without clicking**. |
 
 ## Debugging
 
-If the tool stays on hold (`standing by, waiting for "..." to appear...`), the label it sees on screen does not match any `-title`. Run debug mode with the button visible:
+If the tool keeps scrolling without clicking, the label it sees on screen does not match any `-title`. Run debug mode with the button visible:
 
 ```sh
 ./send-click -debug
@@ -131,6 +139,8 @@ Use whatever string the button actually renders and pass it to `-title`. Matchin
 - For each app, builds its Accessibility tree (`AXUIElement`) and walks it (depth- and budget-limited) looking for an element whose `AXTitle`, `AXDescription`, `AXValue`, `AXHelp`, `AXIdentifier` or `AXLabel` matches the target text.
 - To avoid pressing the wrong thing, only **button-like** controls are accepted (`AXButton`, `AXLink`, `AXMenuItem`, `AXPopUpButton`, `AXMenuButton`, `AXToggleButton`) — this prevents matching stray text (terminal output, logs) or browser tabs whose long titles merely contain the word. Exact matches are tried before substring matches. When the text lives inside a button, it walks up to the nearest pressable button-like ancestor and performs `AXPress`.
 - If nothing is found, it captures the main display, runs `VNRecognizeTextRequest` (Vision), and clicks the center of the matching text box using `CGEvent` mouse events, restoring your original cursor position afterwards.
+- Close/X buttons are searched only inside dialogs, sheets and pages on `-domain` (never in window chrome), with exact label matching; the OCR fallback uses the first `-close-title` and requires the whole recognized string to be that label.
+- When idle, it posts several small, spaced scroll-wheel events at the center of the matching window (slow scroll down), then checks for buttons again; the cursor is restored afterwards.
 - Chromium/Electron apps are nudged with `AXEnhancedUserInterface` and `AXManualAccessibility` so their accessibility tree is built.
 - Acquires an IOKit `PreventUserIdleDisplaySleep` power assertion while running so the display does not sleep or enter the screensaver.
 
@@ -140,8 +150,9 @@ Use whatever string the button actually renders and pass it to `-title`. Matchin
 
 - **"Accessibility permission missing"** — add your terminal in System Settings → Privacy & Security → Accessibility, then reopen the terminal.
 - **"screen capture is unavailable"** — grant Screen Recording to your terminal, then reopen it.
-- **It stays on hold but the button is visible** — run `-debug` and use the exact OCR/AX text (see [Debugging](#debugging)).
+- **It keeps scrolling but the button is visible** — run `-debug` and use the exact OCR/AX text (see [Debugging](#debugging)).
 - **It clicks the wrong thing** — use a more specific `-title`; an exact label is preferred over substring matches.
+- **It closes the wrong thing with the X** — use `-close-title` with the exact label shown by `-debug`, or disable it with `-close=false`.
 
 ## Credits
 
