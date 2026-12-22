@@ -773,7 +773,7 @@ static int scroll_slowly(const char *domain) {
 	usleep(20000);
 
 	for (int i = 0; i < 12; i++) {
-		CGEventRef wheel = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, -3);
+		CGEventRef wheel = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, -18);
 		if (!wheel) {
 			CGWarpMouseCursorPosition(saved);
 			return 0;
@@ -781,10 +781,10 @@ static int scroll_slowly(const char *domain) {
 		CGEventSetLocation(wheel, p);
 		CGEventPost(kCGHIDEventTap, wheel);
 		CFRelease(wheel);
-		usleep(40000);
+		usleep(15000);
 	}
 
-	usleep(100000);
+	usleep(50000);
 	CGWarpMouseCursorPosition(saved);
 	return 1;
 }
