@@ -57,15 +57,14 @@ func TestIdleActions(t *testing.T) {
 	}
 
 	scrollCases := []struct {
-		clicked, closed, want bool
+		clicked, want bool
 	}{
-		{false, false, true},
-		{true, false, false},
-		{false, true, false},
+		{false, true},
+		{true, false},
 	}
 	for _, tc := range scrollCases {
-		if got := shouldScroll(tc.clicked, tc.closed); got != tc.want {
-			t.Errorf("shouldScroll(%v, %v) = %v, want %v", tc.clicked, tc.closed, got, tc.want)
+		if got := shouldScroll(tc.clicked); got != tc.want {
+			t.Errorf("shouldScroll(%v) = %v, want %v", tc.clicked, got, tc.want)
 		}
 	}
 }

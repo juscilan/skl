@@ -1104,7 +1104,7 @@ func main() {
 			}
 		}
 
-		if shouldScroll(clickedThisPass, closedThisPass) && scrollPage(domain) {
+		if shouldScroll(clickedThisPass) && scrollPage(domain) {
 			scrolledThisPass = true
 			lastStatus = ""
 		}
@@ -1186,8 +1186,8 @@ func shouldPressClose(clicked, screenMissing, closeEnabled bool) bool {
 	return closeEnabled && !clicked && !screenMissing
 }
 
-func shouldScroll(clicked, closed bool) bool {
-	return !clicked && !closed
+func shouldScroll(clicked bool) bool {
+	return !clicked
 }
 
 func scrollPage(domain string) bool {
