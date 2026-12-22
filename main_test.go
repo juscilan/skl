@@ -41,21 +41,6 @@ func TestTitlesFlag(t *testing.T) {
 }
 
 func TestIdleActions(t *testing.T) {
-	closeCases := []struct {
-		clicked, screenMissing, enabled, want bool
-	}{
-		{false, false, true, true},
-		{true, false, true, false},
-		{false, true, true, false},
-		{false, false, false, false},
-	}
-	for _, tc := range closeCases {
-		if got := shouldPressClose(tc.clicked, tc.screenMissing, tc.enabled); got != tc.want {
-			t.Errorf("shouldPressClose(%v, %v, %v) = %v, want %v",
-				tc.clicked, tc.screenMissing, tc.enabled, got, tc.want)
-		}
-	}
-
 	scrollCases := []struct {
 		clicked, want bool
 	}{

@@ -33,23 +33,6 @@ static bool cf_str_contains(CFTypeRef v, CFStringRef needle) {
 	return CFStringFind((CFStringRef)v, needle, kCFCompareCaseInsensitive).location != kCFNotFound;
 }
 
-static bool element_has_text(AXUIElementRef el, CFStringRef needle, int exact) {
-	CFStringRef attrs[] = {
-		CFSTR("AXTitle"), CFSTR("AXDescription"), CFSTR("AXValue"),
-		CFSTR("AXHelp"), CFSTR("AXIdentifier"), CFSTR("AXLabel")
-	};
-	int n = (int)(sizeof(attrs) / sizeof(attrs[0]));
-	for (int i = 0; i < n; i++) {
-		CFTypeRef v = NULL;
-		if (AXUIElementCopyAttributeValue(el, attrs[i], &v) == kAXErrorSuccess && v) {
-			bool hit = exact ? cf_str_equals(v, needle) : cf_str_contains(v, needle);
-			CFRelease(v);
-			if (hit) return true;
-		}
-	}
-	return false;
-}
-
 static bool ax_role_equals(AXUIElementRef el, CFStringRef expected) {
 	CFTypeRef r = NULL;
 	if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &r) != kAXErrorSuccess || !r) return false;
@@ -201,13 +184,66 @@ static AXUIElementRef pressable_ancestor(AXUIElementRef el) {
 	return NULL;
 }
 
-static AXUIElementRef ax_find(AXUIElementRef el, CFStringRef needle, int depth, int *budget, int exact) {
-	if (!el || depth > 80 || *budget <= 0) return NULL;
+#define AX_MAX_NEEDLES 16
+
+typedef struct {
+	CFStringRef needle;
+	AXUIElementRef exact;
+	AXUIElementRef sub;
+} AxNeedle;
+
+// Walks the tree once looking for every needle at the same time. Exact matches
+// are kept separately from substring matches so the caller can prefer exact
+// ones globally (matching the old two-phase behavior with a single traversal).
+static void ax_find_multi(AXUIElementRef el, AxNeedle *needles, int nneedles, int depth, int *budget) {
+	if (!el || depth > 80 || *budget <= 0) return;
 	(*budget)--;
 
-	if (element_has_text(el, needle, exact)) {
+	bool want_exact = false;
+	for (int i = 0; i < nneedles; i++) {
+		if (!needles[i].exact) { want_exact = true; break; }
+	}
+	if (!want_exact) return;
+
+	CFStringRef attrs[] = {
+		CFSTR("AXTitle"), CFSTR("AXDescription"), CFSTR("AXValue"),
+		CFSTR("AXHelp"), CFSTR("AXIdentifier"), CFSTR("AXLabel")
+	};
+	int nattrs = (int)(sizeof(attrs) / sizeof(attrs[0]));
+	CFTypeRef vals[6];
+	for (int a = 0; a < nattrs; a++) vals[a] = NULL;
+	for (int a = 0; a < nattrs; a++) {
+		if (AXUIElementCopyAttributeValue(el, attrs[a], &vals[a]) != kAXErrorSuccess) vals[a] = NULL;
+	}
+
+	bool hit_exact[AX_MAX_NEEDLES] = {false};
+	bool hit_sub[AX_MAX_NEEDLES] = {false};
+	bool any_match = false;
+	for (int i = 0; i < nneedles; i++) {
+		if (needles[i].exact) continue;
+		for (int a = 0; a < nattrs; a++) {
+			CFTypeRef v = vals[a];
+			if (!v || CFGetTypeID(v) != CFStringGetTypeID()) continue;
+			if (cf_str_equals(v, needles[i].needle)) hit_exact[i] = true;
+			else if (!needles[i].sub && cf_str_contains(v, needles[i].needle)) hit_sub[i] = true;
+		}
+		if (hit_exact[i] || hit_sub[i]) any_match = true;
+	}
+	if (any_match) {
 		AXUIElementRef target = pressable_ancestor(el);
-		if (target) return target;
+		if (target) {
+			for (int i = 0; i < nneedles; i++) {
+				if (hit_exact[i] && !needles[i].exact) {
+					needles[i].exact = (AXUIElementRef)CFRetain(target);
+				} else if (hit_sub[i] && !needles[i].sub && !needles[i].exact) {
+					needles[i].sub = (AXUIElementRef)CFRetain(target);
+				}
+			}
+			CFRelease(target);
+		}
+	}
+	for (int a = 0; a < nattrs; a++) {
+		if (vals[a]) CFRelease(vals[a]);
 	}
 
 	CFTypeRef children = NULL;
@@ -216,17 +252,33 @@ static AXUIElementRef ax_find(AXUIElementRef el, CFStringRef needle, int depth, 
 			CFArrayRef arr = (CFArrayRef)children;
 			CFIndex n = CFArrayGetCount(arr);
 			for (CFIndex i = 0; i < n; i++) {
-				AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
-				AXUIElementRef found = ax_find(child, needle, depth + 1, budget, exact);
-				if (found) {
-					CFRelease(children);
-					return found;
-				}
+				ax_find_multi((AXUIElementRef)CFArrayGetValueAtIndex(arr, i), needles, nneedles, depth + 1, budget);
 			}
 		}
 		CFRelease(children);
 	}
-	return NULL;
+}
+
+static void ax_find_dialog_multi(AXUIElementRef el, AxNeedle *needles, int nneedles, int depth, int *budget) {
+	if (!el || depth > 3 || *budget <= 0) return;
+	(*budget)--;
+
+	if (depth > 0 && (ax_role_equals(el, CFSTR("AXSheet")) || ax_role_equals(el, CFSTR("AXDialog")))) {
+		ax_find_multi(el, needles, nneedles, 0, budget);
+		return;
+	}
+
+	CFTypeRef children = NULL;
+	if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
+		if (CFGetTypeID(children) == CFArrayGetTypeID()) {
+			CFArrayRef arr = (CFArrayRef)children;
+			CFIndex n = CFArrayGetCount(arr);
+			for (CFIndex i = 0; i < n; i++) {
+				ax_find_dialog_multi((AXUIElementRef)CFArrayGetValueAtIndex(arr, i), needles, nneedles, depth + 1, budget);
+			}
+		}
+		CFRelease(children);
+	}
 }
 
 static int ax_dump_tree(AXUIElementRef el, CFStringRef needle, int depth, int *budget) {
@@ -361,152 +413,91 @@ static bool ax_window_matches_domain(AXUIElementRef win, const char *domain,
 	return docMatch;
 }
 
-static AXUIElementRef ax_find_dialog_match(AXUIElementRef el, CFStringRef needle, int depth, int *budget, int exact) {
-	if (!el || depth > 3 || *budget <= 0) return NULL;
-	(*budget)--;
+// Searches every on-screen app (filtered by domain window when set) for any of
+// the given labels and presses the best match: an exact match (in label order)
+// is preferred, falling back to a substring match. Returns the 1-based index of
+// the matched label, or 0 when nothing was found.
+static int ax_press_multi(char **titles, int ntitles, const char *domain) {
+	if (!titles || ntitles <= 0) return 0;
+	if (ntitles > AX_MAX_NEEDLES) ntitles = AX_MAX_NEEDLES;
 
-	if (depth > 0 && (ax_role_equals(el, CFSTR("AXSheet")) || ax_role_equals(el, CFSTR("AXDialog")))) {
-		return ax_find(el, needle, 0, budget, exact);
+	AxNeedle needles[AX_MAX_NEEDLES];
+	int created = 0;
+	for (int i = 0; i < ntitles; i++) {
+		needles[i].needle = CFStringCreateWithCString(NULL, titles[i], kCFStringEncodingUTF8);
+		needles[i].exact = NULL;
+		needles[i].sub = NULL;
+		if (!needles[i].needle) break;
+		created++;
 	}
-
-	CFTypeRef children = NULL;
-	if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
-		if (CFGetTypeID(children) == CFArrayGetTypeID()) {
-			CFArrayRef arr = (CFArrayRef)children;
-			CFIndex n = CFArrayGetCount(arr);
-			for (CFIndex i = 0; i < n; i++) {
-				AXUIElementRef found = ax_find_dialog_match(
-					(AXUIElementRef)CFArrayGetValueAtIndex(arr, i), needle, depth + 1, budget, exact);
-				if (found) {
-					CFRelease(children);
-					return found;
-				}
-			}
-		}
-		CFRelease(children);
-	}
-	return NULL;
-}
-
-// 1 = pressed via accessibility, 0 = not found
-static int ax_press_button(const char *title, const char *domain) {
-	CFStringRef needle = CFStringCreateWithCString(NULL, title, kCFStringEncodingUTF8);
-	if (!needle) return 0;
+	if (created == 0) return 0;
+	ntitles = created;
 
 	bool hasDomain = (domain != NULL && domain[0] != '\0');
 	pid_t pids[256];
 	int n = window_pids(pids, 256);
-	int result = 0;
+	int chosen = -1;
 
-	// Phase 1: exact matches only. This avoids pressing browser tabs / list rows
-	// whose (long) titles merely contain the target word. Phase 2 falls back to
-	// substring matching for labels that carry extra text.
-	for (int exact = 1; exact >= 0 && result == 0; exact--) {
-		for (int i = 0; i < n && result == 0; i++) {
-			AXUIElementRef app = AXUIElementCreateApplication(pids[i]);
-			if (!app) continue;
-
-			// Nudge Chromium/Electron apps to build their accessibility tree.
-			AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
-			AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
-
-			if (!hasDomain) {
-				int budget = 40000;
-				AXUIElementRef found = ax_find(app, needle, 0, &budget, exact);
-				if (found) {
-					if (AXUIElementPerformAction(found, kAXPressAction) == kAXErrorSuccess) result = 1;
-					CFRelease(found);
-				}
-			} else {
-				CFTypeRef winsRef = NULL;
-				if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
-					if (CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
-						CFArrayRef wins = (CFArrayRef)winsRef;
-						CFIndex nw = CFArrayGetCount(wins);
-						for (CFIndex w = 0; w < nw && result == 0; w++) {
-							AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(wins, w);
-							AXUIElementRef webareas[16];
-							int nwa = 0;
-							if (!ax_window_matches_domain(win, domain, webareas, &nwa, 16)) continue;
-
-							int budget = 40000;
-							AXUIElementRef found = NULL;
-							for (int k = 0; k < nwa && !found; k++) {
-								found = ax_find(webareas[k], needle, 0, &budget, exact);
-							}
-							if (!found) {
-								found = ax_find_dialog_match(win, needle, 0, &budget, exact);
-							}
-							for (int k = 0; k < nwa; k++) CFRelease(webareas[k]);
-
-							if (found) {
-								if (AXUIElementPerformAction(found, kAXPressAction) == kAXErrorSuccess) result = 1;
-								CFRelease(found);
-							}
-						}
-					}
-					CFRelease(winsRef);
-				}
-			}
-			CFRelease(app);
-		}
-	}
-
-	CFRelease(needle);
-	return result;
-}
-
-// Presses an X/close button inside a dialog, sheet or the matching web page.
-// Window chrome (tabs, native close buttons) is deliberately not searched.
-static int ax_press_close_button(const char *title, const char *domain) {
-	CFStringRef needle = CFStringCreateWithCString(NULL, title, kCFStringEncodingUTF8);
-	if (!needle) return 0;
-
-	bool hasDomain = (domain != NULL && domain[0] != '\0');
-	pid_t pids[256];
-	int n = window_pids(pids, 256);
-	int result = 0;
-
-	for (int i = 0; i < n && result == 0; i++) {
+	for (int i = 0; i < n && chosen < 0; i++) {
 		AXUIElementRef app = AXUIElementCreateApplication(pids[i]);
 		if (!app) continue;
 
+		// Nudge Chromium/Electron apps to build their accessibility tree.
 		AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
 		AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
 
-		CFTypeRef winsRef = NULL;
-		if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) != kAXErrorSuccess || !winsRef) {
-			CFRelease(app);
-			continue;
-		}
-		if (CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
-			CFArrayRef wins = (CFArrayRef)winsRef;
-			CFIndex nw = CFArrayGetCount(wins);
-			for (CFIndex w = 0; w < nw && result == 0; w++) {
-				AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(wins, w);
-				AXUIElementRef webareas[16];
-				int nwa = 0;
-				if (hasDomain && !ax_window_matches_domain(win, domain, webareas, &nwa, 16)) continue;
-
-				int budget = 40000;
-				AXUIElementRef found = NULL;
-				for (int k = 0; k < nwa && !found; k++) {
-					found = ax_find(webareas[k], needle, 0, &budget, 1);
+		if (!hasDomain) {
+			int budget = 40000;
+			ax_find_multi(app, needles, ntitles, 0, &budget);
+		} else {
+			CFTypeRef winsRef = NULL;
+			if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+				if (CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+					CFArrayRef wins = (CFArrayRef)winsRef;
+					CFIndex nw = CFArrayGetCount(wins);
+					for (CFIndex w = 0; w < nw; w++) {
+						AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(wins, w);
+						AXUIElementRef webareas[16];
+						int nwa = 0;
+						if (!ax_window_matches_domain(win, domain, webareas, &nwa, 16)) continue;
+						int budget = 40000;
+						for (int k = 0; k < nwa; k++) {
+							ax_find_multi(webareas[k], needles, ntitles, 0, &budget);
+						}
+						ax_find_dialog_multi(win, needles, ntitles, 0, &budget);
+						for (int k = 0; k < nwa; k++) CFRelease(webareas[k]);
+					}
 				}
-				if (!found) found = ax_find_dialog_match(win, needle, 0, &budget, 1);
-				for (int k = 0; k < nwa; k++) CFRelease(webareas[k]);
-
-				if (found) {
-					if (AXUIElementPerformAction(found, kAXPressAction) == kAXErrorSuccess) result = 1;
-					CFRelease(found);
-				}
+				CFRelease(winsRef);
 			}
 		}
-		CFRelease(winsRef);
 		CFRelease(app);
+
+		// Stop as soon as an exact match was found anywhere.
+		for (int j = 0; j < ntitles; j++) {
+			if (needles[j].exact) { chosen = j; break; }
+		}
 	}
 
-	CFRelease(needle);
+	if (chosen < 0) {
+		for (int j = 0; j < ntitles; j++) {
+			if (needles[j].sub) { chosen = j; break; }
+		}
+	}
+
+	int result = 0;
+	if (chosen >= 0) {
+		AXUIElementRef target = needles[chosen].exact ? needles[chosen].exact : needles[chosen].sub;
+		if (target && AXUIElementPerformAction(target, kAXPressAction) == kAXErrorSuccess) {
+			result = chosen + 1;
+		}
+	}
+
+	for (int j = 0; j < ntitles; j++) {
+		if (needles[j].exact) CFRelease(needles[j].exact);
+		if (needles[j].sub) CFRelease(needles[j].sub);
+		CFRelease(needles[j].needle);
+	}
 	return result;
 }
 
@@ -749,31 +740,41 @@ static bool point_in_visible_domain_window(double x, double y, const DomainRect 
 static int scroll_slowly(const char *domain) {
 	DomainRect rects[64];
 	int nrects = 0;
-	CGRect target;
+	CGPoint p = CGPointZero;
 
 	if (domain && domain[0] != '\0') {
 		nrects = collect_domain_rects(domain, rects, 64);
 		if (nrects <= 0) return 0;
-		target = rects[0].rect;
+		// Pick a matching window whose center is actually visible (another
+		// matching window may be hidden behind something or off-screen).
+		bool found = false;
+		for (int i = 0; i < nrects && !found; i++) {
+			if (rects[i].rect.size.width <= 1.0 || rects[i].rect.size.height <= 1.0) continue;
+			CGPoint cand = CGPointMake(rects[i].rect.origin.x + rects[i].rect.size.width * 0.5,
+			                           rects[i].rect.origin.y + rects[i].rect.size.height * 0.5);
+			if (point_in_visible_domain_window(cand.x, cand.y, rects, nrects)) {
+				p = cand;
+				found = true;
+			}
+		}
+		if (!found) return 0;
 	} else {
-		target = CGDisplayBounds(CGMainDisplayID());
+		CGRect target = CGDisplayBounds(CGMainDisplayID());
+		if (target.size.width <= 1.0 || target.size.height <= 1.0) return 0;
+		p = CGPointMake(target.origin.x + target.size.width * 0.5,
+		                target.origin.y + target.size.height * 0.5);
 	}
-	if (target.size.width <= 1.0 || target.size.height <= 1.0) return 0;
 
 	CGEventRef ev = CGEventCreate(NULL);
 	if (!ev) return 0;
 	CGPoint saved = CGEventGetLocation(ev);
 	CFRelease(ev);
 
-	CGPoint p = CGPointMake(target.origin.x + target.size.width * 0.5,
-	                        target.origin.y + target.size.height * 0.5);
-	if (nrects > 0 && !point_in_visible_domain_window(p.x, p.y, rects, nrects)) return 0;
-
 	CGWarpMouseCursorPosition(p);
 	usleep(20000);
 
 	for (int i = 0; i < 12; i++) {
-		CGEventRef wheel = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, -18);
+		CGEventRef wheel = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, -40);
 		if (!wheel) {
 			CGWarpMouseCursorPosition(saved);
 			return 0;
@@ -809,22 +810,43 @@ static bool ocr_text_matches(NSString *observed, NSString *needle, int exact) {
 	return [[a substringToIndex:n] caseInsensitiveCompare:[b substringToIndex:n]] == NSOrderedSame;
 }
 
-// Returns: 1 found (x,y set), 0 not found, -1 failed, -2 no screen image.
-// When dump is non-zero, prints every recognized string and screen point instead
-// of searching, and returns 1 if the screen could be read. With exact set, only
-// a whole recognized string equal to the needle matches (used for "X" buttons).
-static int ocr_scan(const char *text, double *outX, double *outY, int dump, const char *domain, int exact) {
-	@autoreleasepool {
-		bool hasDomain = (domain != NULL && domain[0] != '\0');
-		DomainRect domainRects[64];
-		int nDomainRects = 0;
-		if (hasDomain) {
-			nDomainRects = collect_domain_rects(domain, domainRects, 64);
-			if (!dump && nDomainRects == 0) {
-				return 0;
-			}
-		}
+// A screen capture + Vision OCR pass is expensive (~1.5s), so the recognized
+// strings are cached for the whole lookup cycle and reused for every label
+// instead of capturing the screen once per label.
+#define OCR_CACHE_MAX 512
 
+static char *ocr_cache_text[OCR_CACHE_MAX];
+static double ocr_cache_x[OCR_CACHE_MAX];
+static double ocr_cache_y[OCR_CACHE_MAX];
+static int ocr_cache_count = 0;
+static int ocr_cache_state = 0; // 0 = not refreshed, 1 = ready, -1 = failed, -2 = no screen
+static DomainRect ocr_cache_domain_rects[64];
+static int ocr_cache_domain_nrects = 0;
+
+static void ocr_reset_cache(void) {
+	for (int i = 0; i < ocr_cache_count; i++) {
+		free(ocr_cache_text[i]);
+		ocr_cache_text[i] = NULL;
+	}
+	ocr_cache_count = 0;
+	ocr_cache_state = 0;
+	ocr_cache_domain_nrects = 0;
+}
+
+// Runs screencapture + Vision OCR once and fills the cache. Returns the state:
+// 1 ready, -1 recognition failed, -2 no screen image/capture.
+static int ocr_refresh_cache(const char *domain, int force) {
+	ocr_reset_cache();
+	bool hasDomain = (domain != NULL && domain[0] != '\0');
+	if (hasDomain) {
+		ocr_cache_domain_nrects = collect_domain_rects(domain, ocr_cache_domain_rects, 64);
+		if (!force && ocr_cache_domain_nrects == 0) {
+			ocr_cache_state = 1;
+			return ocr_cache_state;
+		}
+	}
+
+	@autoreleasepool {
 		char path[256];
 		snprintf(path, sizeof(path), "/tmp/sendclick-%d.png", (int)getpid());
 
@@ -832,7 +854,8 @@ static int ocr_scan(const char *text, double *outX, double *outY, int dump, cons
 		snprintf(cmd, sizeof(cmd), "screencapture -x -m -o '%s' 2>/dev/null", path);
 		if (system(cmd) != 0) {
 			unlink(path);
-			return -2;
+			ocr_cache_state = -2;
+			return ocr_cache_state;
 		}
 
 		CFURLRef url = CFURLCreateFromFileSystemRepresentation(
@@ -843,7 +866,8 @@ static int ocr_scan(const char *text, double *outX, double *outY, int dump, cons
 		if (!img) {
 			if (src) CFRelease(src);
 			unlink(path);
-			return -2;
+			ocr_cache_state = -2;
+			return ocr_cache_state;
 		}
 
 		CGRect bounds = CGDisplayBounds(CGMainDisplayID());
@@ -854,40 +878,26 @@ static int ocr_scan(const char *text, double *outX, double *outY, int dump, cons
 		[req setUsesLanguageCorrection:NO];
 
 		NSError *err = nil;
-		int result = 0;
-		pid_t owners[64];
-		int nowners = ancestor_pids(owners, 64);
+		int state = 1;
 		if (![handler performRequests:@[req] error:&err]) {
-			result = -1;
+			state = -1;
 		} else {
-			NSString *needle = text ? [NSString stringWithUTF8String:text] : nil;
 			for (VNRecognizedTextObservation *obs in [req results]) {
+				if (ocr_cache_count >= OCR_CACHE_MAX) break;
 				VNRecognizedText *top = [[obs topCandidates:1] firstObject];
 				if (!top) continue;
+				NSString *s = [top string];
+				const char *utf8 = s ? [s UTF8String] : NULL;
+				if (!utf8) continue;
+				char *copy = strdup(utf8);
+				if (!copy) continue;
 				CGRect bb = [obs boundingBox];
 				double nx = bb.origin.x + bb.size.width / 2.0;
 				double ny = 1.0 - (bb.origin.y + bb.size.height / 2.0);
-				double px = bounds.origin.x + nx * bounds.size.width;
-				double py = bounds.origin.y + ny * bounds.size.height;
-				if (dump) {
-					const char *tag = (hasDomain && point_in_visible_domain_window(px, py, domainRects, nDomainRects)) ? " [domain]" : "";
-					printf("OCR (%.0f,%.0f)%s \"%s\"\n", px, py, tag, [[top string] UTF8String]);
-				} else if (needle) {
-					NSString *s = [top string];
-					if (ocr_text_matches(s, needle, exact)) {
-						// Reject hits where the word is buried inside a long line (shell prompt,
-						// command line, log output, status text). Real button labels are short.
-						NSUInteger tl = [s length], nl = [needle length];
-						if (tl <= nl * 2 + 16 &&
-						    !point_in_owned_window(px, py, owners, nowners) &&
-						    (!hasDomain || point_in_visible_domain_window(px, py, domainRects, nDomainRects))) {
-							*outX = px;
-							*outY = py;
-							result = 1;
-							break;
-						}
-					}
-				}
+				ocr_cache_text[ocr_cache_count] = copy;
+				ocr_cache_x[ocr_cache_count] = bounds.origin.x + nx * bounds.size.width;
+				ocr_cache_y[ocr_cache_count] = bounds.origin.y + ny * bounds.size.height;
+				ocr_cache_count++;
 			}
 		}
 
@@ -896,17 +906,64 @@ static int ocr_scan(const char *text, double *outX, double *outY, int dump, cons
 		CGImageRelease(img);
 		if (src) CFRelease(src);
 		unlink(path);
-		if (dump && result != -1) result = 1;
-		return result;
+		ocr_cache_state = state;
+		return ocr_cache_state;
 	}
+}
+
+// Returns: 1 found (x,y set), 0 not found, -1 failed, -2 no screen image.
+// When dump is non-zero, prints every recognized string and screen point instead
+// of searching, and returns 1 if the screen could be read. With exact set, only
+// a whole recognized string equal to the needle matches (used for "X" buttons).
+static int ocr_scan(const char *text, double *outX, double *outY, int dump, const char *domain, int exact) {
+	bool hasDomain = (domain != NULL && domain[0] != '\0');
+	if (dump) {
+		ocr_refresh_cache(domain, 1);
+	} else if (ocr_cache_state == 0) {
+		ocr_refresh_cache(domain, 0);
+	}
+	if (ocr_cache_state == -2) return -2;
+	if (ocr_cache_state == -1) return -1;
+	if (!dump && hasDomain && ocr_cache_domain_nrects == 0) return 0;
+
+	if (dump) {
+		for (int i = 0; i < ocr_cache_count; i++) {
+			double px = ocr_cache_x[i], py = ocr_cache_y[i];
+			const char *tag = (hasDomain && point_in_visible_domain_window(px, py, ocr_cache_domain_rects, ocr_cache_domain_nrects)) ? " [domain]" : "";
+			printf("OCR (%.0f,%.0f)%s \"%s\"\n", px, py, tag, ocr_cache_text[i]);
+		}
+		return 1;
+	}
+	if (!text) return 0;
+
+	@autoreleasepool {
+		NSString *needle = [NSString stringWithUTF8String:text];
+		if (!needle) return 0;
+		pid_t owners[64];
+		int nowners = ancestor_pids(owners, 64);
+		for (int i = 0; i < ocr_cache_count; i++) {
+			NSString *s = [NSString stringWithUTF8String:ocr_cache_text[i]];
+			if (!s) continue;
+			if (ocr_text_matches(s, needle, exact)) {
+				// Reject hits where the word is buried inside a long line (shell prompt,
+				// command line, log output, status text). Real button labels are short.
+				NSUInteger tl = [s length], nl = [needle length];
+				double px = ocr_cache_x[i], py = ocr_cache_y[i];
+				if (tl <= nl * 2 + 16 &&
+				    !point_in_owned_window(px, py, owners, nowners) &&
+				    (!hasDomain || point_in_visible_domain_window(px, py, ocr_cache_domain_rects, ocr_cache_domain_nrects))) {
+					*outX = px;
+					*outY = py;
+					return 1;
+				}
+			}
+		}
+	}
+	return 0;
 }
 
 static int ocr_find(const char *text, double *outX, double *outY, const char *domain) {
 	return ocr_scan(text, outX, outY, 0, domain, 0);
-}
-
-static int ocr_find_exact(const char *text, double *outX, double *outY, const char *domain) {
-	return ocr_scan(text, outX, outY, 0, domain, 1);
 }
 
 // ------------------------------------------------------------------ power
@@ -1002,9 +1059,6 @@ func main() {
 	interval := flag.Duration("interval", 500*time.Millisecond, "delay between clicks")
 	titles := &titlesFlag{values: []string{"Confirmar", "Adicionar aos"}}
 	flag.Var(titles, "title", "text/title of a button to click (repeatable; defaults: Confirmar, Adicionar aos)")
-	closeEnabled := flag.Bool("close", true, "close message boxes by clicking their X button")
-	closeTitles := &titlesFlag{values: []string{"X", "Fechar", "Close"}}
-	flag.Var(closeTitles, "close-title", "text of the close/X button (repeatable; defaults: X, Fechar, Close)")
 	domainFlag := flag.String("domain", "facebook.com", "only click inside browser windows on this domain (empty = any)")
 	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
 	debug := flag.Bool("debug", false, "print AX matches and all OCR text, then exit (no clicking)")
@@ -1067,34 +1121,16 @@ func main() {
 	lastStatus := ""
 	for {
 		clickedThisPass := false
-		closedThisPass := false
 		scrolledThisPass := false
 		screenMissing := false
-		for _, title := range titles.values {
-			method := pressTarget(title, domain)
-			switch method {
+		ocrReset()
+		for _, res := range pressTargets(domain, titles.values) {
+			switch res.method {
 			case "accessibility", "ocr":
 				clickedThisPass = true
 				lastStatus = ""
 				clicks++
-				fmt.Printf("clicked %q via %s (#%d)\n", title, method, clicks)
-				if *count > 0 && clicks >= *count {
-					fmt.Printf("reached %d click(s), done.\n", clicks)
-					return
-				}
-			case "screen-recording-missing":
-				screenMissing = true
-			}
-		}
-
-		if shouldPressClose(clickedThisPass, screenMissing, *closeEnabled) {
-			method, title := pressClose(domain, closeTitles.values)
-			switch method {
-			case "accessibility", "ocr":
-				closedThisPass = true
-				lastStatus = ""
-				clicks++
-				fmt.Printf("closed message box via %q using %s (#%d)\n", title, method, clicks)
+				fmt.Printf("clicked %q via %s (#%d)\n", res.title, res.method, clicks)
 				if *count > 0 && clicks >= *count {
 					fmt.Printf("reached %d click(s), done.\n", clicks)
 					return
@@ -1111,7 +1147,6 @@ func main() {
 
 		switch {
 		case clickedThisPass:
-		case closedThisPass:
 		case screenMissing:
 			if lastStatus != "screen-recording-missing" {
 				fmt.Println("targets not found and screen capture is unavailable (grant Screen Recording); scrolling anyway.")
@@ -1142,30 +1177,57 @@ func main() {
 	}
 }
 
-func pressTarget(title, domain string) string {
-	if axPress(title, domain) == 1 {
-		return "accessibility"
-	}
-	x, y, r := ocrFind(title, domain)
-	if r == 1 {
-		if clickAt(x, y) {
-			return "ocr"
-		}
-		fmt.Fprintln(os.Stderr, "failed to create mouse click events.")
-		return ""
-	}
-	if r == -2 {
-		return "screen-recording-missing"
-	}
-	return ""
+type clickResult struct {
+	method string
+	title  string
 }
 
-func axPress(title, domain string) int {
-	cTitle := C.CString(title)
-	defer C.free(unsafe.Pointer(cTitle))
+// Looks for all target labels at once: one Accessibility pass for every label,
+// then (if Accessibility found nothing) cached OCR results for each label.
+func pressTargets(domain string, titles []string) []clickResult {
+	var out []clickResult
+	if len(titles) == 0 {
+		return out
+	}
+	if idx := axPressAny(titles, domain); idx >= 0 {
+		return append(out, clickResult{"accessibility", titles[idx]})
+	}
+	for _, title := range titles {
+		x, y, r := ocrFind(title, domain)
+		if r == 1 {
+			if clickAt(x, y) {
+				out = append(out, clickResult{"ocr", title})
+			} else {
+				fmt.Fprintln(os.Stderr, "failed to create mouse click events.")
+			}
+		} else if r == -2 {
+			out = append(out, clickResult{"screen-recording-missing", ""})
+			break
+		}
+	}
+	return out
+}
+
+func axPressAny(titles []string, domain string) int {
+	if len(titles) == 0 {
+		return -1
+	}
+	cTitles := make([]*C.char, len(titles))
+	for i, title := range titles {
+		cTitles[i] = C.CString(title)
+		defer C.free(unsafe.Pointer(cTitles[i]))
+	}
 	cDomain := C.CString(domain)
 	defer C.free(unsafe.Pointer(cDomain))
-	return int(C.ax_press_button(cTitle, cDomain))
+	idx := int(C.ax_press_multi((**C.char)(unsafe.Pointer(&cTitles[0])), C.int(len(titles)), cDomain))
+	if idx <= 0 {
+		return -1
+	}
+	return idx - 1
+}
+
+func ocrReset() {
+	C.ocr_reset_cache()
 }
 
 func ocrFind(text, domain string) (float64, float64, int) {
@@ -1182,10 +1244,6 @@ func clickAt(x, y float64) bool {
 	return C.click_at_point(C.double(x), C.double(y)) != 0
 }
 
-func shouldPressClose(clicked, screenMissing, closeEnabled bool) bool {
-	return closeEnabled && !clicked && !screenMissing
-}
-
 func shouldScroll(clicked bool) bool {
 	return !clicked
 }
@@ -1194,50 +1252,6 @@ func scrollPage(domain string) bool {
 	cDomain := C.CString(domain)
 	defer C.free(unsafe.Pointer(cDomain))
 	return C.scroll_slowly(cDomain) != 0
-}
-
-// AX tries every configured close label (cheap); the OCR fallback uses the
-// first one only, since a screen capture is needed for each attempt.
-func pressClose(domain string, titles []string) (string, string) {
-	for _, title := range titles {
-		if axPressClose(title, domain) == 1 {
-			return "accessibility", title
-		}
-	}
-	if len(titles) == 0 {
-		return "", ""
-	}
-	title := titles[0]
-	x, y, r := ocrFindExact(title, domain)
-	if r == 1 {
-		if clickAt(x, y) {
-			return "ocr", title
-		}
-		fmt.Fprintln(os.Stderr, "failed to create mouse click events.")
-		return "", ""
-	}
-	if r == -2 {
-		return "screen-recording-missing", ""
-	}
-	return "", ""
-}
-
-func axPressClose(title, domain string) int {
-	cTitle := C.CString(title)
-	defer C.free(unsafe.Pointer(cTitle))
-	cDomain := C.CString(domain)
-	defer C.free(unsafe.Pointer(cDomain))
-	return int(C.ax_press_close_button(cTitle, cDomain))
-}
-
-func ocrFindExact(text, domain string) (float64, float64, int) {
-	cText := C.CString(text)
-	defer C.free(unsafe.Pointer(cText))
-	cDomain := C.CString(domain)
-	defer C.free(unsafe.Pointer(cDomain))
-	var x, y C.double
-	r := int(C.ocr_find_exact(cText, &x, &y, cDomain))
-	return float64(x), float64(y), r
 }
 
 func axDebug(title, domain string) {
