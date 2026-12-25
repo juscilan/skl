@@ -803,8 +803,8 @@ static int scroll_slowly(const char *domain) {
 	return 1;
 }
 
-// Sites CSS-elide button labels ("Adicionar aos amigos" renders as
-// "Adicionar aos ami..."), so OCR can see a truncated form of the full text.
+// Sites CSS-elide button labels (a long label can render as a truncated
+// "...") so OCR can see a truncated form of the full text.
 // Accept a normal substring match, or a prefix match when either side ends in
 // an ellipsis. Short strings are excluded so unrelated text is not matched.
 static bool ocr_text_matches(NSString *observed, NSString *needle, int exact) {
@@ -1070,9 +1070,9 @@ func quoteTitles(titles []string) string {
 func main() {
 	delay := flag.Int("delay", 1, "seconds to wait before starting")
 	interval := flag.Duration("interval", 500*time.Millisecond, "delay between clicks")
-	titles := &titlesFlag{values: []string{"Confirmar", "Adicionar aos"}}
-	flag.Var(titles, "title", "text/title of a button to click (repeatable; defaults: Confirmar, Adicionar aos)")
-	domainFlag := flag.String("domain", "facebook.com", "only click inside browser windows on this domain (empty = any)")
+	titles := &titlesFlag{values: []string{"Follow", "Seguir"}}
+	flag.Var(titles, "title", "text/title of a button to click (repeatable; defaults: Follow, Seguir)")
+	domainFlag := flag.String("domain", "instagram.com", "only click inside browser windows on this domain (empty = any)")
 	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
 	debug := flag.Bool("debug", false, "print AX matches and all OCR text, then exit (no clicking)")
 	flag.Parse()

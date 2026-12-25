@@ -7,7 +7,7 @@ It never needs you to position the cursor. `send-click` locates the button in tw
 1. **Accessibility (primary)** — walks the macOS Accessibility tree of every on-screen app, finds the element whose title/label matches, and presses it directly. This is precise and does not move your mouse.
 2. **OCR (fallback)** — if Accessibility cannot find it, captures the screen and uses Apple's Vision framework to read the text, then clicks the matching spot with a synthetic mouse event.
 
-Built for automating repetitive dialogs (e.g. the `Confirmar` and `Adicionar aos` buttons that keep showing up), but works with any visible, text-labelled button. Several target labels can be watched at once; each one is found and clicked with the same Accessibility-then-OCR scheme. When no target is visible it slowly scrolls the page and keeps looking — forever, until you stop it.
+Built for automating repetitive dialogs (e.g. the `Follow` / `Seguir` buttons on Instagram), but works with any visible, text-labelled button. Several target labels can be watched at once; each one is found and clicked with the same Accessibility-then-OCR scheme. When no target is visible it slowly scrolls the page and keeps looking — forever, until you stop it.
 
 
 
@@ -79,15 +79,15 @@ After enabling them the first time, **quit and reopen the terminal** so the perm
 ## Usage
 
 ```sh
-# Click every "Confirmar" and "Adicionar aos" button that appears,
+# Click every "Follow" and "Seguir" button that appears,
 # every 500ms, forever (the two labels are the defaults)
 ./send-click
 
 # Watch a different single label, click once, then exit
-./send-click -title "Confirmar pedido" -count 1
+./send-click -title "Follow" -count 1
 
 # Watch several labels: repeat -title once per label
-./send-click -title "Adicionar aos" -title "Confirmar"
+./send-click -title "Follow" -title "Seguir"
 
 # Wait 5s before starting, then click once per second
 ./send-click -title "OK" -delay 5 -interval 1s
@@ -101,8 +101,8 @@ When none of the target buttons is on screen, `send-click` scrolls the matching 
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
-| `-title` | string (repeatable) | `Confirmar`, `Adicionar aos` | Text/title of a button to click. Repeat the flag to watch several labels. Using it once replaces the defaults. Matched case-insensitively (exact match first, then substring); OCR also accepts a label elided with `...` by the page's CSS. |
-| `-domain` | string | `facebook.com` | Only click inside browser windows whose active page matches this domain (empty `""` matches any window). |
+| `-title` | string (repeatable) | `Follow`, `Seguir` | Text/title of a button to click. Repeat the flag to watch several labels. Using it once replaces the defaults. Matched case-insensitively (exact match first, then substring); OCR also accepts a label elided with `...` by the page's CSS. |
+| `-domain` | string | `instagram.com` | Only click inside browser windows whose active page matches this domain (empty `""` matches any window). |
 | `-count` | int | `0` | Stop after N clicks. `0` runs forever (scrolling between clicks). |
 | `-delay` | int | `1` | Seconds to wait before starting. |
 | `-interval` | duration | `500ms` | How often to check for the button (e.g. `250ms`, `500ms`, `1s`). |

@@ -10,11 +10,11 @@ func TestNormalizeDomain(t *testing.T) {
 		in   string
 		want string
 	}{
-		{"facebook.com", "facebook.com"},
-		{"  FACEBOOK.COM  ", "facebook.com"},
-		{"https://www.facebook.com/groups/123?ref=share", "facebook.com"},
-		{"http://facebook.com:8080/path", "facebook.com"},
-		{".facebook.com.", "facebook.com"},
+		{"instagram.com", "instagram.com"},
+		{"  INSTAGRAM.COM  ", "instagram.com"},
+		{"https://www.instagram.com/explore/?ref=share", "instagram.com"},
+		{"http://instagram.com:8080/path", "instagram.com"},
+		{".instagram.com.", "instagram.com"},
 		{"", ""},
 	}
 	for _, tc := range cases {
@@ -25,8 +25,8 @@ func TestNormalizeDomain(t *testing.T) {
 }
 
 func TestTitlesFlag(t *testing.T) {
-	f := &titlesFlag{values: []string{"Confirmar", "Adicionar aos"}}
-	if got, want := f.String(), "Confirmar, Adicionar aos"; got != want {
+	f := &titlesFlag{values: []string{"Follow", "Seguir"}}
+	if got, want := f.String(), "Follow, Seguir"; got != want {
 		t.Errorf("String() = %q, want %q", got, want)
 	}
 
@@ -59,8 +59,8 @@ func TestQuoteTitles(t *testing.T) {
 		in   []string
 		want string
 	}{
-		{[]string{"Confirmar"}, `"Confirmar"`},
-		{[]string{"Confirmar", "Adicionar aos"}, `"Confirmar" or "Adicionar aos"`},
+		{[]string{"Follow"}, `"Follow"`},
+		{[]string{"Follow", "Seguir"}, `"Follow" or "Seguir"`},
 		{[]string{"A", "B", "C"}, `"A", "B" or "C"`},
 		{nil, ""},
 	}
@@ -77,18 +77,18 @@ func TestUrlMatchesDomain(t *testing.T) {
 		domain string
 		want   bool
 	}{
-		{"https://facebook.com", "facebook.com", true},
-		{"https://facebook.com/", "facebook.com", true},
-		{"https://www.facebook.com/marketplace", "facebook.com", true},
-		{"http://m.facebook.com/login", "facebook.com", true},
-		{"https://business.facebook.com:8443/latest/home", "facebook.com", true},
-		{"https://notfacebook.com/", "facebook.com", false},
-		{"https://facebook.com.evil.com/", "facebook.com", false},
-		{"https://google.com/?q=facebook.com", "facebook.com", false},
-		{"devtools://devtools/bundled/inspector.html", "facebook.com", false},
-		{"chrome://settings/", "facebook.com", false},
-		{"file:///Users/test/facebook.com.html", "facebook.com", false},
-		{"", "facebook.com", false},
+		{"https://instagram.com", "instagram.com", true},
+		{"https://instagram.com/", "instagram.com", true},
+		{"https://www.instagram.com/explore/", "instagram.com", true},
+		{"http://m.instagram.com/login", "instagram.com", true},
+		{"https://business.instagram.com:8443/latest/home", "instagram.com", true},
+		{"https://notinstagram.com/", "instagram.com", false},
+		{"https://instagram.com.evil.com/", "instagram.com", false},
+		{"https://google.com/?q=instagram.com", "instagram.com", false},
+		{"devtools://devtools/bundled/inspector.html", "instagram.com", false},
+		{"chrome://settings/", "instagram.com", false},
+		{"file:///Users/test/instagram.com.html", "instagram.com", false},
+		{"", "instagram.com", false},
 		{"https://example.com/", "", true},
 	}
 	for _, tc := range cases {
