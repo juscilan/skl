@@ -734,35 +734,47 @@ static bool point_in_visible_domain_window(double x, double y, const DomainRect 
 	return visibleMatch;
 }
 
-// Slowly scrolls down inside a visible window on the target domain. Each wheel
-// event is small and spaced out so the feed has time to load while we look for
-// action buttons. The cursor is restored afterwards.
+static bool find_scroll_point(const DomainRect *rects, int nrects, CGPoint *out) {
+	static const double fx[] = {0.5, 0.5, 0.5, 0.3, 0.7, 0.3, 0.7};
+	static const double fy[] = {0.5, 0.3, 0.7, 0.5, 0.5, 0.3, 0.7};
+	for (int r = 0; r < nrects; r++) {
+		CGRect rect = rects[r].rect;
+		for (int i = 0; i < 7; i++) {
+			CGPoint p = CGPointMake(rect.origin.x + rect.size.width * fx[i],
+			                        rect.origin.y + rect.size.height * fy[i]);
+			if (point_in_visible_domain_window(p.x, p.y, rects, nrects)) {
+				*out = p;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+// Slowly scrolls down only inside a visible window on the target domain.
+// When a domain is specified, no mouse movement/scroll happens unless a
+// visible point inside a matching domain window is found.
 static int scroll_slowly(const char *domain) {
 	DomainRect rects[64];
 	int nrects = 0;
-	CGPoint p = CGPointZero;
-
-	if (domain && domain[0] != '\0') {
+	bool hasDomain = (domain != NULL && domain[0] != '\0');
+	if (hasDomain) {
 		nrects = collect_domain_rects(domain, rects, 64);
 		if (nrects <= 0) return 0;
-		// Pick a matching window whose center is actually visible (another
-		// matching window may be hidden behind something or off-screen).
-		bool found = false;
-		for (int i = 0; i < nrects && !found; i++) {
-			if (rects[i].rect.size.width <= 1.0 || rects[i].rect.size.height <= 1.0) continue;
-			CGPoint cand = CGPointMake(rects[i].rect.origin.x + rects[i].rect.size.width * 0.5,
-			                           rects[i].rect.origin.y + rects[i].rect.size.height * 0.5);
-			if (point_in_visible_domain_window(cand.x, cand.y, rects, nrects)) {
-				p = cand;
-				found = true;
-			}
-		}
-		if (!found) return 0;
-	} else {
-		CGRect target = CGDisplayBounds(CGMainDisplayID());
-		if (target.size.width <= 1.0 || target.size.height <= 1.0) return 0;
-		p = CGPointMake(target.origin.x + target.size.width * 0.5,
-		                target.origin.y + target.size.height * 0.5);
+	}
+
+	CGRect target = CGDisplayBounds(CGMainDisplayID());
+	if (nrects > 0) {
+		target = rects[0].rect;
+	}
+	if (target.size.width <= 1.0 || target.size.height <= 1.0) return 0;
+
+	CGPoint p = CGPointMake(target.origin.x + target.size.width * 0.5,
+	                        target.origin.y + target.size.height * 0.6);
+	if (hasDomain) {
+		CGPoint domainPoint;
+		if (!find_scroll_point(rects, nrects, &domainPoint)) return 0;
+		p = domainPoint;
 	}
 
 	CGEventRef ev = CGEventCreate(NULL);
@@ -771,21 +783,22 @@ static int scroll_slowly(const char *domain) {
 	CFRelease(ev);
 
 	CGWarpMouseCursorPosition(p);
-	usleep(20000);
+	usleep(60000);
 
-	for (int i = 0; i < 12; i++) {
-		CGEventRef wheel = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, -40);
+	for (int i = 0; i < 10; i++) {
+		CGEventRef wheel = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, -120);
 		if (!wheel) {
 			CGWarpMouseCursorPosition(saved);
 			return 0;
 		}
+		CGEventSetIntegerValueField(wheel, kCGScrollWheelEventIsContinuous, 1);
 		CGEventSetLocation(wheel, p);
 		CGEventPost(kCGHIDEventTap, wheel);
 		CFRelease(wheel);
-		usleep(15000);
+		usleep(60000);
 	}
 
-	usleep(50000);
+	usleep(100000);
 	CGWarpMouseCursorPosition(saved);
 	return 1;
 }
