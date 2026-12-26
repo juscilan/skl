@@ -3,6 +3,7 @@ package main
 import (
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestNormalizeDomain(t *testing.T) {
@@ -50,6 +51,21 @@ func TestIdleActions(t *testing.T) {
 	for _, tc := range scrollCases {
 		if got := shouldScroll(tc.clicked); got != tc.want {
 			t.Errorf("shouldScroll(%v) = %v, want %v", tc.clicked, got, tc.want)
+		}
+	}
+
+	waitCases := []struct {
+		clicked  bool
+		interval time.Duration
+		want     time.Duration
+	}{
+		{false, 500 * time.Millisecond, 500 * time.Millisecond},
+		{true, 500 * time.Millisecond, 4 * time.Second},
+		{true, time.Second, 4 * time.Second},
+	}
+	for _, tc := range waitCases {
+		if got := loopWait(tc.clicked, tc.interval); got != tc.want {
+			t.Errorf("loopWait(%v, %v) = %v, want %v", tc.clicked, tc.interval, got, tc.want)
 		}
 	}
 }

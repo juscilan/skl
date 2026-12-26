@@ -1067,6 +1067,15 @@ func quoteTitles(titles []string) string {
 	return strings.Join(quoted[:len(quoted)-1], ", ") + " or " + quoted[len(quoted)-1]
 }
 
+const clickWait = 4 * time.Second
+
+func loopWait(clicked bool, interval time.Duration) time.Duration {
+	if clicked {
+		return clickWait
+	}
+	return interval
+}
+
 func main() {
 	delay := flag.Int("delay", 1, "seconds to wait before starting")
 	interval := flag.Duration("interval", 500*time.Millisecond, "delay between clicks")
@@ -1185,7 +1194,7 @@ func main() {
 		case <-stop:
 			fmt.Printf("\nstopped after %d click(s).\n", clicks)
 			return
-		case <-time.After(*interval):
+		case <-time.After(loopWait(clickedThisPass, *interval)):
 		}
 	}
 }
@@ -1209,10 +1218,9 @@ func pressTargets(domain string, titles []string) []clickResult {
 		x, y, r := ocrFind(title, domain)
 		if r == 1 {
 			if clickAt(x, y) {
-				out = append(out, clickResult{"ocr", title})
-			} else {
-				fmt.Fprintln(os.Stderr, "failed to create mouse click events.")
+				return append(out, clickResult{"ocr", title})
 			}
+			fmt.Fprintln(os.Stderr, "failed to create mouse click events.")
 		} else if r == -2 {
 			out = append(out, clickResult{"screen-recording-missing", ""})
 			break
