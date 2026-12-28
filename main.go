@@ -1079,9 +1079,9 @@ func loopWait(clicked bool, interval time.Duration) time.Duration {
 func main() {
 	delay := flag.Int("delay", 1, "seconds to wait before starting")
 	interval := flag.Duration("interval", 500*time.Millisecond, "delay between clicks")
-	titles := &titlesFlag{values: []string{"Follow", "Seguir"}}
-	flag.Var(titles, "title", "text/title of a button to click (repeatable; defaults: Follow, Seguir)")
-	domainFlag := flag.String("domain", "instagram.com", "only click inside browser windows on this domain (empty = any)")
+	titles := &titlesFlag{values: []string{"Conectar"}}
+	flag.Var(titles, "title", "text/title of a button to click (repeatable; default: Conectar)")
+	domainFlag := flag.String("domain", "facebook.com", "only click inside browser windows on this domain (empty = any)")
 	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
 	debug := flag.Bool("debug", false, "print AX matches and all OCR text, then exit (no clicking)")
 	flag.Parse()
