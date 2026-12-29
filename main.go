@@ -1081,7 +1081,7 @@ func main() {
 	interval := flag.Duration("interval", 500*time.Millisecond, "delay between clicks")
 	titles := &titlesFlag{values: []string{"Conectar"}}
 	flag.Var(titles, "title", "text/title of a button to click (repeatable; default: Conectar)")
-	domainFlag := flag.String("domain", "facebook.com", "only click inside browser windows on this domain (empty = any)")
+	domainFlag := flag.String("domain", "linkedin.com", "only click inside browser windows on this domain (empty = any)")
 	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
 	debug := flag.Bool("debug", false, "print AX matches and all OCR text, then exit (no clicking)")
 	flag.Parse()

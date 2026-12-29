@@ -102,7 +102,7 @@ When none of the target buttons is on screen, `send-click` scrolls the matching 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `-title` | string (repeatable) | `Conectar` | Text/title of a button to click. Repeat the flag to watch several labels. Using it once replaces the defaults. Matched case-insensitively (exact match first, then substring); OCR also accepts a label elided with `...` by the page's CSS. |
-| `-domain` | string | `facebook.com` | Only click inside browser windows whose active page matches this domain (empty `""` matches any window). |
+| `-domain` | string | `linkedin.com` | Only click inside browser windows whose active page matches this domain (empty `""` matches any window). |
 | `-count` | int | `0` | Stop after N clicks. `0` runs forever (scrolling between clicks). |
 | `-delay` | int | `1` | Seconds to wait before starting. |
 | `-interval` | duration | `500ms` | How often to check for the button (e.g. `250ms`, `500ms`, `1s`). |
