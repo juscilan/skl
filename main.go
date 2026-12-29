@@ -2,12 +2,14 @@ package main
 
 /*
 #cgo CFLAGS: -x objective-c
-#cgo LDFLAGS: -framework ApplicationServices -framework CoreGraphics -framework CoreFoundation -framework Foundation -framework Vision -framework ImageIO -framework IOKit
+#cgo LDFLAGS: -framework ApplicationServices -framework CoreGraphics -framework CoreFoundation -framework AppKit -framework Foundation -framework Vision -framework ImageIO -framework IOKit
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <Vision/Vision.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -803,8 +805,89 @@ static int scroll_slowly(const char *domain) {
 	return 1;
 }
 
-// Sites CSS-elide button labels ("Adicionar aos amigos" renders as
-// "Adicionar aos ami..."), so OCR can see a truncated form of the full text.
+// Raises the AX window matching a previously collected domain window rect.
+static void ax_raise_domain_window(pid_t pid, CGRect rect) {
+	AXUIElementRef app = AXUIElementCreateApplication(pid);
+	if (!app) return;
+	CFTypeRef winsRef = NULL;
+	if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+		if (CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+			CFArrayRef wins = (CFArrayRef)winsRef;
+			CFIndex nw = CFArrayGetCount(wins);
+			for (CFIndex w = 0; w < nw; w++) {
+				AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(wins, w);
+				CGRect r;
+				if (ax_get_rect(win, &r) &&
+				    fabs(r.origin.x - rect.origin.x) <= 2.0 &&
+				    fabs(r.origin.y - rect.origin.y) <= 2.0 &&
+				    fabs(r.size.width - rect.size.width) <= 2.0 &&
+				    fabs(r.size.height - rect.size.height) <= 2.0) {
+					AXUIElementPerformAction(win, kAXRaiseAction);
+					break;
+				}
+			}
+		}
+		CFRelease(winsRef);
+	}
+	CFRelease(app);
+}
+
+// Sends Command+Shift+R (hard reload, bypassing cache) to a visible browser
+// window on the target domain. Returns 1 if the keystroke was posted, 0 otherwise.
+static int hard_reload_domain(const char *domain) {
+	DomainRect rects[64];
+	int nrects = 0;
+	if (domain != NULL && domain[0] != '\0') {
+		nrects = collect_domain_rects(domain, rects, 64);
+		if (nrects <= 0) return 0;
+	}
+
+	pid_t targetPid = nrects > 0 ? rects[0].pid : 0;
+	if (targetPid == 0) {
+		// No domain filter: pick the frontmost on-screen app other than the
+		// terminal that launched us, so we never reload the terminal itself.
+		pid_t owners[64];
+		int nowners = ancestor_pids(owners, 64);
+		pid_t pids[256];
+		int npids = window_pids(pids, 256);
+		for (int i = 0; i < npids; i++) {
+			bool owned = false;
+			for (int j = 0; j < nowners; j++) if (owners[j] == pids[i]) { owned = true; break; }
+			if (!owned) { targetPid = pids[i]; break; }
+		}
+	}
+
+	if (targetPid > 0) {
+		@autoreleasepool {
+			NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:targetPid];
+			[app activateWithOptions:0];
+		}
+		if (nrects > 0) ax_raise_domain_window(targetPid, rects[0].rect);
+		usleep(200000);
+	}
+
+	// Virtual keycode 15 is the R key; Command+Shift+R is Chrome/Safari hard reload.
+	CGEventFlags flags = kCGEventFlagMaskCommand | kCGEventFlagMaskShift;
+	CGEventRef down = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)15, true);
+	CGEventRef up = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)15, false);
+	if (!down || !up) {
+		if (down) CFRelease(down);
+		if (up) CFRelease(up);
+		return 0;
+	}
+	CGEventSetFlags(down, flags);
+	CGEventSetFlags(up, flags);
+	CGEventPost(kCGHIDEventTap, down);
+	usleep(30000);
+	CGEventPost(kCGHIDEventTap, up);
+	CFRelease(down);
+	CFRelease(up);
+	usleep(150000);
+	return 1;
+}
+
+// Sites CSS-elide button labels (a long label can render as a truncated
+// "...") so OCR can see a truncated form of the full text.
 // Accept a normal substring match, or a prefix match when either side ends in
 // an ellipsis. Short strings are excluded so unrelated text is not matched.
 static bool ocr_text_matches(NSString *observed, NSString *needle, int exact) {
@@ -1067,13 +1150,28 @@ func quoteTitles(titles []string) string {
 	return strings.Join(quoted[:len(quoted)-1], ", ") + " or " + quoted[len(quoted)-1]
 }
 
+const clickWait = 4 * time.Second
+
+func loopWait(clicked bool, interval time.Duration) time.Duration {
+	if clicked {
+		return clickWait
+	}
+	return interval
+}
+
+// Reload only on an idle pass so a hard refresh never interrupts a click.
+func shouldReload(now, lastReload time.Time, every time.Duration, clicked bool) bool {
+	return every > 0 && !clicked && now.Sub(lastReload) >= every
+}
+
 func main() {
 	delay := flag.Int("delay", 1, "seconds to wait before starting")
 	interval := flag.Duration("interval", 500*time.Millisecond, "delay between clicks")
-	titles := &titlesFlag{values: []string{"Confirmar", "Adicionar aos"}}
-	flag.Var(titles, "title", "text/title of a button to click (repeatable; defaults: Confirmar, Adicionar aos)")
-	domainFlag := flag.String("domain", "facebook.com", "only click inside browser windows on this domain (empty = any)")
+	titles := &titlesFlag{values: []string{"Conectar"}}
+	flag.Var(titles, "title", "text/title of a button to click (repeatable; default: Conectar)")
+	domainFlag := flag.String("domain", "linkedin.com", "only click inside browser windows on this domain (empty = any)")
 	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
+	reloadEvery := flag.Duration("reload", 2*time.Minute, "periodically send Command+Shift+R to hard-reload the page (0 = off)")
 	debug := flag.Bool("debug", false, "print AX matches and all OCR text, then exit (no clicking)")
 	flag.Parse()
 
@@ -1132,9 +1230,11 @@ func main() {
 
 	clicks := 0
 	lastStatus := ""
+	lastReload := time.Now()
 	for {
 		clickedThisPass := false
 		scrolledThisPass := false
+		reloadedThisPass := false
 		screenMissing := false
 		ocrReset()
 		for _, res := range pressTargets(domain, titles.values) {
@@ -1153,13 +1253,24 @@ func main() {
 			}
 		}
 
-		if shouldScroll(clickedThisPass) && scrollPage(domain) {
+		now := time.Now()
+		if shouldReload(now, lastReload, *reloadEvery, clickedThisPass) {
+			lastReload = now
+			if hardReload(domain) {
+				reloadedThisPass = true
+				lastStatus = "reloading"
+				fmt.Println("sent Command+Shift+R (hard reload)...")
+			}
+		}
+
+		if !reloadedThisPass && shouldScroll(clickedThisPass) && scrollPage(domain) {
 			scrolledThisPass = true
 			lastStatus = ""
 		}
 
 		switch {
 		case clickedThisPass:
+		case reloadedThisPass:
 		case screenMissing:
 			if lastStatus != "screen-recording-missing" {
 				fmt.Println("targets not found and screen capture is unavailable (grant Screen Recording); scrolling anyway.")
@@ -1185,7 +1296,7 @@ func main() {
 		case <-stop:
 			fmt.Printf("\nstopped after %d click(s).\n", clicks)
 			return
-		case <-time.After(*interval):
+		case <-time.After(loopWait(clickedThisPass, *interval)):
 		}
 	}
 }
@@ -1209,10 +1320,9 @@ func pressTargets(domain string, titles []string) []clickResult {
 		x, y, r := ocrFind(title, domain)
 		if r == 1 {
 			if clickAt(x, y) {
-				out = append(out, clickResult{"ocr", title})
-			} else {
-				fmt.Fprintln(os.Stderr, "failed to create mouse click events.")
+				return append(out, clickResult{"ocr", title})
 			}
+			fmt.Fprintln(os.Stderr, "failed to create mouse click events.")
 		} else if r == -2 {
 			out = append(out, clickResult{"screen-recording-missing", ""})
 			break
@@ -1265,6 +1375,12 @@ func scrollPage(domain string) bool {
 	cDomain := C.CString(domain)
 	defer C.free(unsafe.Pointer(cDomain))
 	return C.scroll_slowly(cDomain) != 0
+}
+
+func hardReload(domain string) bool {
+	cDomain := C.CString(domain)
+	defer C.free(unsafe.Pointer(cDomain))
+	return C.hard_reload_domain(cDomain) != 0
 }
 
 func axDebug(title, domain string) {
