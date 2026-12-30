@@ -7,8 +7,8 @@ import (
 )
 
 func TestDefaults(t *testing.T) {
-	if defaultTitle != "Seguir" {
-		t.Errorf("defaultTitle = %q, want %q", defaultTitle, "Seguir")
+	if got, want := defaultTitles, ([]string{"Conectar", "Seguir"}); !reflect.DeepEqual(got, want) {
+		t.Errorf("defaultTitles = %v, want %v", got, want)
 	}
 	if defaultDomain != "linkedin.com" {
 		t.Errorf("defaultDomain = %q, want %q", defaultDomain, "linkedin.com")
