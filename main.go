@@ -1161,7 +1161,7 @@ func quoteTitles(titles []string) string {
 }
 
 const (
-	defaultTitle  = "Conectar"
+	defaultTitle  = "Seguir"
 	defaultDomain = "linkedin.com"
 )
 
@@ -1183,7 +1183,7 @@ func main() {
 	delay := flag.Int("delay", 1, "seconds to wait before starting")
 	interval := flag.Duration("interval", 500*time.Millisecond, "delay between clicks")
 	titles := &titlesFlag{values: []string{defaultTitle}}
-	flag.Var(titles, "title", "text/title of a button to click (repeatable; default: Conectar)")
+	flag.Var(titles, "title", "text/title of a button to click (repeatable; default: Seguir)")
 	domainFlag := flag.String("domain", defaultDomain, "only click and scroll inside browser windows on this domain (empty = any)")
 	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
 	reloadEvery := flag.Duration("reload", 2*time.Minute, "periodically send Command+Shift+R to hard-reload the page (0 = off)")
