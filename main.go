@@ -8,6 +8,7 @@ package main
 #import <Foundation/Foundation.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <Vision/Vision.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -717,12 +718,22 @@ static bool point_in_visible_domain_window(double x, double y, const DomainRect 
 		if (!CGRectMakeWithDictionaryRepresentation(b, &r)) continue;
 		if (!CGRectContainsPoint(r, pt)) continue;
 
-		// First (topmost) normal window covering (x, y) must belong to a matching domain window.
+		// First (topmost) normal window covering (x, y) must be a matching
+		// domain window itself. Compare bounds as well as pid so a different
+		// window of the same browser (on another site) cannot receive clicks
+		// or scroll events when it overlaps a LinkedIn window.
 		CFNumberRef pidNum = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowOwnerPID);
 		int pid = 0;
-		if (pidNum && CFNumberGetValue(pidNum, kCFNumberIntType, &pid)) {
+		CGRect topRect = CGRectZero;
+		if (pidNum && CFNumberGetValue(pidNum, kCFNumberIntType, &pid) &&
+		    CGRectMakeWithDictionaryRepresentation(b, &topRect)) {
 			for (int k = 0; k < nrects; k++) {
-				if (rects[k].pid == pid && CGRectContainsPoint(rects[k].rect, pt)) {
+				CGRect dr = rects[k].rect;
+				if (rects[k].pid == pid &&
+				    fabs(topRect.origin.x - dr.origin.x) <= 2.0 &&
+				    fabs(topRect.origin.y - dr.origin.y) <= 2.0 &&
+				    fabs(topRect.size.width - dr.size.width) <= 2.0 &&
+				    fabs(topRect.size.height - dr.size.height) <= 2.0) {
 					visibleMatch = true;
 					break;
 				}
@@ -1067,6 +1078,11 @@ func quoteTitles(titles []string) string {
 	return strings.Join(quoted[:len(quoted)-1], ", ") + " or " + quoted[len(quoted)-1]
 }
 
+const (
+	defaultTitle  = "Conectar"
+	defaultDomain = "linkedin.com"
+)
+
 const clickWait = 4 * time.Second
 
 func loopWait(clicked bool, interval time.Duration) time.Duration {
@@ -1079,9 +1095,9 @@ func loopWait(clicked bool, interval time.Duration) time.Duration {
 func main() {
 	delay := flag.Int("delay", 1, "seconds to wait before starting")
 	interval := flag.Duration("interval", 500*time.Millisecond, "delay between clicks")
-	titles := &titlesFlag{values: []string{"Conectar"}}
+	titles := &titlesFlag{values: []string{defaultTitle}}
 	flag.Var(titles, "title", "text/title of a button to click (repeatable; default: Conectar)")
-	domainFlag := flag.String("domain", "linkedin.com", "only click inside browser windows on this domain (empty = any)")
+	domainFlag := flag.String("domain", defaultDomain, "only click and scroll inside browser windows on this domain (empty = any)")
 	count := flag.Int("count", 0, "stop after N clicks (0 = run forever)")
 	debug := flag.Bool("debug", false, "print AX matches and all OCR text, then exit (no clicking)")
 	flag.Parse()

@@ -6,6 +6,15 @@ import (
 	"time"
 )
 
+func TestDefaults(t *testing.T) {
+	if defaultTitle != "Conectar" {
+		t.Errorf("defaultTitle = %q, want %q", defaultTitle, "Conectar")
+	}
+	if defaultDomain != "linkedin.com" {
+		t.Errorf("defaultDomain = %q, want %q", defaultDomain, "linkedin.com")
+	}
+}
+
 func TestNormalizeDomain(t *testing.T) {
 	cases := []struct {
 		in   string
