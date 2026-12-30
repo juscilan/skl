@@ -91,11 +91,17 @@ After enabling them the first time, **quit and reopen the terminal** so the perm
 
 # Wait 5s before starting, then click once per second
 ./send-click -title "OK" -delay 5 -interval 1s
+
+# Hard-reload the page (Command+Shift+R) every minute while idle
+./send-click -reload 1m
+
+# Disable periodic reloads
+./send-click -reload 0
 ```
 
 Stop at any time with `Ctrl+C`.
 
-When none of the target buttons is on screen, `send-click` scrolls the matching browser window down slowly, a little at a time, then checks again — the cycle repeats forever. It prints `scrolling slowly, looking for action buttons...` once, then clicks automatically as soon as a button shows up (and scrolls again afterwards).
+When none of the target buttons is on screen, `send-click` scrolls the matching browser window down slowly, a little at a time, then checks again — the cycle repeats forever. It prints `scrolling slowly, looking for action buttons...` once, then clicks automatically as soon as a button shows up (and scrolls again afterwards). Every `-reload` interval (default `2m`) on an idle pass, it activates a visible window on the target domain and sends **Command+Shift+R** (hard reload) to refresh the page; scrolling is skipped on that pass.
 
 ### Flags
 
@@ -106,6 +112,7 @@ When none of the target buttons is on screen, `send-click` scrolls the matching 
 | `-count` | int | `0` | Stop after N clicks. `0` runs forever (scrolling between clicks). |
 | `-delay` | int | `1` | Seconds to wait before starting. |
 | `-interval` | duration | `500ms` | How often to check for the button (e.g. `250ms`, `500ms`, `1s`). |
+| `-reload` | duration | `2m` | Send Command+Shift+R to hard-reload the target domain window after this interval with no clicks (`0` disables). |
 | `-debug` | bool | `false` | Print Accessibility matches and every OCR string on screen (with coordinates), then exit **without clicking**. |
 
 ## Debugging
@@ -132,6 +139,7 @@ Use whatever string the button actually renders and pass it to `-title`. Matchin
 - To avoid pressing the wrong thing, only **button-like** controls are accepted (`AXButton`, `AXLink`, `AXMenuItem`, `AXPopUpButton`, `AXMenuButton`, `AXToggleButton`) — this prevents matching stray text (terminal output, logs) or browser tabs whose long titles merely contain the word. Exact matches are tried before substring matches. When the text lives inside a button, it walks up to the nearest pressable button-like ancestor and performs `AXPress`.
 - If nothing is found, it captures the main display, runs `VNRecognizeTextRequest` (Vision), and clicks the center of the matching text box using `CGEvent` mouse events, restoring your original cursor position afterwards.
 - When idle, it posts several small, spaced scroll-wheel events at the center of the matching window (slow scroll down), then checks for buttons again; the cursor is restored afterwards.
+- Periodically (see `-reload`), it activates a visible window on the target domain and posts Command+Shift+R (`CGEvent` keycode 15 with Command+Shift flags) for a cache-bypassing refresh.
 - Chromium/Electron apps are nudged with `AXEnhancedUserInterface` and `AXManualAccessibility` so their accessibility tree is built.
 - Acquires an IOKit `PreventUserIdleDisplaySleep` power assertion while running so the display does not sleep or enter the screensaver.
 

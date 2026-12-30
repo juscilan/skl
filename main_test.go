@@ -79,6 +79,28 @@ func TestIdleActions(t *testing.T) {
 	}
 }
 
+func TestShouldReload(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name       string
+		now        time.Time
+		lastReload time.Time
+		every      time.Duration
+		clicked    bool
+		want       bool
+	}{
+		{"disabled", base.Add(5 * time.Minute), base, 0, false, false},
+		{"not yet due", base.Add(90 * time.Second), base, 2 * time.Minute, false, false},
+		{"due and idle", base.Add(2 * time.Minute), base, 2 * time.Minute, false, true},
+		{"due but clicked", base.Add(2 * time.Minute), base, 2 * time.Minute, true, false},
+	}
+	for _, tc := range cases {
+		if got := shouldReload(tc.now, tc.lastReload, tc.every, tc.clicked); got != tc.want {
+			t.Errorf("%s: shouldReload() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestQuoteTitles(t *testing.T) {
 	cases := []struct {
 		in   []string
